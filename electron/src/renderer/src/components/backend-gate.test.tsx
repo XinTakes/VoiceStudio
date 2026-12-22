@@ -72,6 +72,29 @@ it('presents an interrupted runtime as a resumable install', () => {
   ).not.toBeInTheDocument();
 });
 
+it('shows the real error when setup stops for an unrecognised reason (#4902)', () => {
+  backendStatus.message = 'Runtime setup exited with code 2';
+  render(
+    <BackendGate>
+      <div>workspace</div>
+    </BackendGate>,
+  );
+  expect(
+    screen.getByText(`${i18n.t('backend.failed')} Runtime setup exited with code 2`),
+  ).toBeInTheDocument();
+});
+
+it('keeps the specific advice for a setup problem it recognises', () => {
+  backendStatus.message = 'raw detail';
+  backendStatus.setupIssue = 'files_locked';
+  render(
+    <BackendGate>
+      <div>workspace</div>
+    </BackendGate>,
+  );
+  expect(screen.queryByText(new RegExp(i18n.t('backend.failed')))).not.toBeInTheDocument();
+});
+
 it('keeps branded chrome outside the scrolling installer content', () => {
   backendStatus.stage = 'installing';
   backendStatus.elapsedMs = 30_000;
@@ -739,14 +762,14 @@ it('names the host a failed setup download could not reach (#4502)', () => {
 });
 
 it('shows one status pill with the stage and elapsed time while starting', () => {
-  backendStatus.elapsedMs = 12_000;
+  backendStatus.elapsedMs = 127_000;
 
   renderGate('starting');
 
   const pill = screen.getByTestId('backend-status-pill');
   expect(pill).toHaveAttribute('data-state', 'starting');
   expect(pill).toHaveTextContent(i18n.t('backend.pill_starting'));
-  expect(pill).toHaveTextContent(i18n.t('backend.elapsed', { seconds: 12 }));
+  expect(pill).toHaveTextContent(i18n.t('backend.elapsed', { time: '2m 7s' }));
 });
 
 it('shows a failed pill and keeps the raw log tail under More fixes', () => {
