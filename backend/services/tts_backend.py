@@ -211,6 +211,21 @@ class TTSInputError(ValueError):
     /v1/audio/speech maps it to 400 explicitly (#1173 class — these used to
     surface as opaque 500s like "need at least one array to concatenate")."""
 
+    diagnostic_expected = True
+
+
+class TTSReferenceFault(TTSInputError):
+    """Reading the reference failed in a way the user's input does not explain."""
+
+    diagnostic_expected = False
+
+
+def reference_error(message: str, cause: BaseException) -> TTSInputError:
+    """A missing or invalid reference is expected; any other I/O error is a fault."""
+    absent = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+    fault = isinstance(cause, OSError) and not isinstance(cause, absent)
+    return (TTSReferenceFault if fault else TTSInputError)(message)
+
 
 def _speech_rate(value) -> float:
     import math
@@ -1894,8 +1909,11 @@ def generate_with_cached_ref(model, *, ref_audio, ref_text, **gen_kw):
                 if ref_audio else None
             )
         if prompt is not None:
+            from services.inference_cancellation import InferenceCancelled
             try:
                 return model.generate(voice_clone_prompt=prompt, **gen_kw)
+            except InferenceCancelled:
+                raise  # stopped on request; the voice prompt is fine
             except Exception as e:  # noqa: BLE001 — fall back to the inline ref
                 logger.warning("voice_clone_prompt generate failed; retrying inline ref: %s", e)
         with release_scope():
@@ -2802,7 +2820,9 @@ class Caramel2Backend(TTSBackend):
                 try:
                     from services.caramel2 import MetalWorker
                     from services.caramel2.mlx_engine import CaramelEngine as MLXEngine
+                    from services.model_manager import bound_mlx_cache
 
+                    bound_mlx_cache()
                     self._model = MetalWorker(MLXEngine, root)
                     return
                 except (ImportError, OSError, RuntimeError) as exc:
@@ -3347,7 +3367,7 @@ def _outetts_speaker_file(ref_audio: str) -> str:
     try:
         st = os.stat(ref_audio)
     except OSError as e:
-        raise TTSInputError("The reference audio file is missing or unreadable.") from e
+        raise reference_error("The reference audio file is missing or unreadable.", e) from e
     digest = hashlib.sha256(
         f"{os.path.abspath(ref_audio)}|{st.st_size}|{st.st_mtime_ns}".encode()
     ).hexdigest()[:32]
@@ -3428,6 +3448,10 @@ class MLXAudioBackend(TTSBackend):
     }
     DEFAULT_MODEL_KEY = "kokoro"
 
+    # Models whose finished output is above the shared 24 kHz. As in the other
+    # VoxCPM2 engines, it skips the mastering chain, which would only colour it.
+    STUDIO_RATES = {"voxcpm2": 48000}
+
     # Languages each curated model is documented to speak, as ISO 639-1 codes.
     # Drives both the language picker and the synthesis guard, so neither can
     # offer a language the model cannot say. Custom repos stay open-ended.
@@ -3506,12 +3530,19 @@ class MLXAudioBackend(TTSBackend):
     def __init__(self):
         self._generation_lock = threading.Lock()
         self._model = None
-        self._sr = 24000  # most mlx-audio engines emit 24 kHz mono
         # Env var > persisted UI choice (#981 — Model Catalogue curated-
         # model picker) > default. Mirrors active_backend_id()'s resolution
         # order exactly so power-users can still pin a model without the UI
         # silently undoing it.
         self._model_id = self.configured_identity()
+        # Fixed with the model id, so a running job never changes rate.
+        self._sr = self.rate_for(self._model_id)
+        self.applies_own_mastering = self._sr != self.rate_for("")
+
+    @classmethod
+    def rate_for(cls, model_id: str) -> int:
+        """The rate this adapter returns for ``model_id``; most models are 24 kHz mono."""
+        return cls.STUDIO_RATES.get(cls.curated_key_for(model_id) or "", 24000)
 
     @classmethod
     def configured_identity(cls) -> str:
@@ -3644,6 +3675,9 @@ class MLXAudioBackend(TTSBackend):
             from utils.espeak_data import ensure_espeak_data_path
             ensure_espeak_data_path()
         from mlx_audio.tts.utils import load_model
+        from services.model_manager import bound_mlx_cache
+
+        bound_mlx_cache()
         _harden_mlx_audio_eos_ids()
         target = self._model_id
         load_kwargs = {}
@@ -4632,6 +4666,9 @@ _LAZY_REGISTRY: dict[str, tuple[str, str]] = {
     # own Python 3.10 venv (upstream pins transformers==4.46.3 / torch==2.6.0,
     # which conflict with the parent's >=5.3). Gated behind its venv + a CUDA host.
     "ming-tts": ("engines.ming_tts", "MingTTSBackend"),
+    # ZONOS3-Small (MLX nvfp4) — opt-in, 64 GB Apple Silicon only, own venv
+    # (the runtime is a pinned, unreleased mlx-audio commit).
+    "zonos3-small": ("engines.zonos3_small", "Zonos3SmallBackend"),
     # audio.cpp (0xShug0/audio.cpp) — pure-C++ ggml runtime, no Python venv.
     # v1 serves Breeze-TTS-2 (en+zh, clone+design) through a parent-managed
     # audiocpp_server over loopback HTTP. Gated behind a server binary
@@ -4754,6 +4791,7 @@ _INSTALL_HINTS: dict[str, str] = {
     "dots-tts":      "git clone rednote-hilab/dots.tts + set OMNIVOICE_DOTS_TTS_DIR  (own venv, transformers==4.57; 2B, ~9 GB weights; CUDA/CPU, Linux/macOS only — on Windows use the audio.cpp dots.tts engine; Apache-2.0)",
     "confucius4-tts":"git clone netease-youdao/Confucius4-TTS + set OMNIVOICE_CONFUCIUS4_TTS_DIR  (own Python 3.10 venv; 14-lang cross-lingual zero-shot clone; ~5 GB weights auto-download; CUDA/ROCm/XPU/NPU/CPU, no MPS; Apache-2.0)",
     "ming-tts":      "git clone inclusionAI/Ming-3.0-tts + set OMNIVOICE_MING_TTS_DIR  (own Python 3.10 venv, transformers==4.46.3; 0.5B, ~3 GB weights auto-download; 7 langs zero-shot clone; NVIDIA CUDA only; MIT)",
+    "zonos3-small":  "Install ZONOS3-Small from Model Catalogue (Apple Silicon with 64 GB of memory or more, own venv), then download its 40 GB weights row. See docs/engines/zonos3-small.md.",
     "audiocpp":     "download the matching audio.cpp v0.9.7 prebuilt + set OMNIVOICE_AUDIOCPP_BIN, then explicitly install Breeze-TTS-2 in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF server, no Python; en+zh clone+design; ~4.73 GiB; weights research/non-commercial only)",
     "audiocpp-dots": "download the matching audio.cpp v0.9.7 prebuilt (Model Catalogue installs it) + explicitly install dots.tts SOAR in Model Catalogue → Models  (native CPU/Vulkan/CUDA/Metal GGUF on Windows, macOS and Linux; multilingual voice cloning; ~3 GB; Apache-2.0)",
     "audiocpp-drama3": "install audio.cpp v0.9.7 (Model Catalogue installs it) + Drama 3 GGUF in Model Catalogue → Models  (35B MoE multilingual clone + inline/scoped tags, 15.88–23.87 GiB download, GPU staging or CPU fallback; Built with Fish Audio — Fish Audio Community License v1.0)",
@@ -4803,6 +4841,7 @@ _ENGINE_DOCS: dict[str, str] = {
     "dots-tts":             "docs/engines/dots-tts.md",
     "confucius4-tts":       "docs/engines/confucius4-tts.md",
     "ming-tts":             "docs/engines/ming-tts.md",
+    "zonos3-small":         "docs/engines/zonos3-small.md",
     "indextts2":            "docs/engines/indextts.md",
     "gpt-sovits":           "docs/engines/gpt-sovits.md",
     "sherpa-onnx":          "docs/engines/sherpa-onnx.md",
@@ -4872,6 +4911,18 @@ def voice_design_support(cls) -> Optional[bool]:
     None when the engine never declared it (or it depends on the model)."""
     value = getattr(cls, "supports_voice_design", None)
     return value if isinstance(value, bool) else None
+
+
+def speaks_in_default_voice(backend) -> bool:
+    """True when a request that names no voice still gets a fixed built-in one,
+    so its speaker does not depend on the seed."""
+    default = getattr(backend, "DEFAULT_VOICE", None)
+    try:
+        active = getattr(backend, "active_preset_voices", None)
+        voices = active() if callable(active) else preset_voices_of(type(backend))
+        return isinstance(default, str) and default in voices
+    except Exception:  # noqa: BLE001 — unknown means the seed may define the voice
+        return False
 
 
 def preset_voices_of(cls) -> list[str]:
@@ -5179,7 +5230,11 @@ def get_backend_class(backend_id: str) -> type[TTSBackend]:
 def output_sample_rate(backend_id: str) -> Optional[int]:
     """Read a live rate or an adapter's declared default without loading a model."""
     try:
-        if _active_instance is not None and _active_instance_id == backend_id:
+        if backend_id == "mlx-audio":
+            # The rate belongs to the selected model, which the live instance
+            # may not hold yet.
+            rate = MLXAudioBackend.rate_for(MLXAudioBackend.configured_identity())
+        elif _active_instance is not None and _active_instance_id == backend_id:
             rate = _active_instance.sample_rate
         else:
             rate = getattr(get_backend_class(backend_id), "_DEFAULT_SAMPLE_RATE", None)

@@ -29,6 +29,7 @@ import { projectSession, type DubProject } from '../projects/project-format';
 import { DUB_DRAFT_KEY, restoreDubDraft } from './dub-draft';
 import { dubInputIssue, type DubInputIssue } from './dub-input-issue';
 import { toast } from 'sonner';
+import { announceSpeechReview } from '@/lib/speech-review';
 import { Store } from '@tanstack/store';
 import { useStore } from '@tanstack/react-store';
 import { apiJson, ApiError } from '@/lib/api/client';
@@ -194,6 +195,7 @@ export interface DubSession {
   instruct?: string;
   sourceLanguage?: string;
   numSpeakers?: number;
+  verifySpeech?: boolean;
   autoFitOverflow?: boolean;
   /** Immutable generated takes, independent of final-track publication. */
   speechPreviews?: Record<string, Record<string, { url: string; key: string }>>;
@@ -379,6 +381,7 @@ const unsubscribeDraft = dubSession.subscribe(() => {
     current.translationInstructions !== previousDraft.translationInstructions ||
     current.exportOptions !== previousDraft.exportOptions ||
     current.timingStrategy !== previousDraft.timingStrategy ||
+    current.verifySpeech !== previousDraft.verifySpeech ||
     current.autoFitOverflow !== previousDraft.autoFitOverflow ||
     current.generatedRequestKeys !== previousDraft.generatedRequestKeys ||
     current.publishedRevisionByLang !== previousDraft.publishedRevisionByLang ||
@@ -490,6 +493,7 @@ export const setDubProduction = (
   value: Pick<
     DubSession,
     | 'timingStrategy'
+    | 'verifySpeech'
     | 'autoFitOverflow'
     | 'voiceMatch'
     | 'narrationWanted'
@@ -1445,6 +1449,8 @@ class DubTaskEventError extends Error {
     readonly proof: TaskDiagnosticProof | null,
     readonly eventKey: string,
     readonly error_code: string,
+    /** The backend already reported this failure, or expected it. */
+    readonly diagnosticHandled: boolean,
   ) {
     super(message);
   }
@@ -1709,8 +1715,12 @@ function taskEvent(
         task.proof,
         taskFailureKey(event),
         taskFailureCode(event),
+        event.diagnostic_handled === true,
       );
-    throw new Error(message);
+    // Request streams (transcription) say when the backend already reported it.
+    throw Object.assign(new Error(message), {
+      diagnosticHandled: event.diagnostic_handled === true,
+    });
   }
   return event.type === terminal;
 }
@@ -1943,6 +1953,7 @@ export async function uploadDub(
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -2037,6 +2048,7 @@ export async function ingestDubUrl(value: string, cookieFile?: File, fetchSubs =
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -2423,6 +2435,7 @@ export async function translateDub(
             start: segment.start,
             end: segment.end,
             slot_seconds: segment.end - segment.start,
+            profile_id: segment.profile_id || undefined,
           })),
         }),
       }).catch((error: unknown) => {
@@ -2598,6 +2611,7 @@ async function watchGeneration(
           });
       }
       if (event.type === 'done') {
+        announceSpeechReview(event.verification);
         patch({ lastGenerationError: undefined });
         const syncScores = Array.isArray(event.sync_scores) ? event.sync_scores : [];
         result = {
@@ -3144,6 +3158,7 @@ export function discardDubRecovery(): void {
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,
@@ -3187,6 +3202,7 @@ export function resetDubSession(): boolean {
     dialect: current.dialect,
     translationInstructions: current.translationInstructions,
     timingStrategy: current.timingStrategy,
+    verifySpeech: current.verifySpeech,
     autoFitOverflow: current.autoFitOverflow,
     voiceMatch: current.voiceMatch,
     sourceLanguage: current.sourceLanguage,

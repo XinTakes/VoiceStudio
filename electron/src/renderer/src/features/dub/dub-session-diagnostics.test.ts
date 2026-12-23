@@ -53,7 +53,7 @@ vi.mock('@/lib/api/client', async (load) => ({
 import { dubSession, generateDub, resumeDub } from './dub-session';
 import { refreshDiagnosticState, setDiagnosticConsent } from '@/lib/diagnostic-reports';
 
-const failure: { type: string; reason: string; stage: string; error_code?: string } = {
+const failure: { type: string; reason: string; stage: string; error_code?: string; diagnostic_handled?: boolean } = {
   type: 'error', reason: 'private archived story content', stage: 'generation',
 };
 const payload = (event: object) => 'data: ' + JSON.stringify(event) + '\n\n';
@@ -154,6 +154,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   delete failure.error_code;
+  delete failure.diagnostic_handled;
   releaseVerification?.();
   releaseNewGeneration?.();
   releaseNewGeneration = undefined;
@@ -222,6 +223,15 @@ it('captures a genuinely new live resumed failure using server sequence evidence
   );
 });
 
+it('does not report a transcription failure the backend already reported', async () => {
+  failure.diagnostic_handled = true;
+  await setDiagnosticConsent(true);
+  dubSession.setState((current) => ({ ...current, recovery: 'transcribing', taskId: null }));
+  await resumeDub();
+  await waitFor(() => expect(dubSession.state.failure).toBeTruthy());
+  expect(fixture.capture).not.toHaveBeenCalled();
+});
+
 it('cannot move a live failure into a later consent epoch while checking its persisted evidence', async () => {
   mode = 'live';
   initialStatus = 'running';
@@ -288,6 +298,17 @@ it('keeps a newly submitted generation worker failure reportable', async () => {
     category: 'generation_failed',
     stage: 'dub',
   });
+});
+
+it('does not report a dub task failure the backend already reported', async () => {
+  failure.diagnostic_handled = true;
+  await setDiagnosticConsent(true);
+  dubSession.setState((current) => ({ ...current, recovery: null, taskId: null }));
+  await generateDub('English', 'en');
+  await waitFor(() => expect(dubSession.state.failure).toBeTruthy());
+  // The report would follow the shown failure by a few microtasks.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(fixture.capture).not.toHaveBeenCalled();
 });
 
 it.each([

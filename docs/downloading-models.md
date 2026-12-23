@@ -22,7 +22,10 @@ To keep that path **fast** despite Xet being off, the app runs a built-in
 byte ranges in flight, caps each range at 16 MB, and records every completed
 range in a resume manifest. After a dropped connection, only unfinished ranges
 are fetched again: the install retries the accelerator and resumes that
-manifest. An origin without range support remains a single stream within the
+manifest. A network or temporary server failure that comes after at least one
+new completed range does not count towards the install's five attempts, so an
+unstable connection keeps resuming; failures with nothing new still hand over to
+the plain downloader. An origin without range support remains a single stream within the
 accelerator. Before publishing the file, the accelerator checks its size and
 supported content digest: Git blob SHA-1 for 40-character ETags (including the
 Git object header), or SHA-256 for 64-character LFS ETags. A checksum mismatch
@@ -280,3 +283,17 @@ the download again immediately.
   the cache location with `HF_HOME` / `HF_HUB_CACHE`. An install also keeps
   2 GB free on the model disk after the download, so it needs the download
   size plus 2 GB; the warning in Model Catalogue shows both numbers.
+
+### Choosing models by hardware
+
+The recommended model set considers available total system RAM and dedicated
+GPU memory, leaving headroom for the system. Known Whisper variants that exceed
+the estimated working-memory budget are omitted from the recommended bundle,
+while lighter alternatives are offered. All supported models remain available
+in the catalogue, including the required VoiceStudio TTS model.
+
+Model rows and model packs show approximate working RAM and dedicated VRAM
+for models with known estimates, beside their download sizes. Apple Silicon
+uses shared memory, so the estimate is shown as RAM. These estimates are
+advisory; actual utilization can vary with the engine, generation parameters
+and other apps running on the same machine.

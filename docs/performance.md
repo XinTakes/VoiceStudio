@@ -199,6 +199,15 @@ holds its VRAM until it does, so a Flush (or a retry) issued seconds after a
 timeout is competing with a job that is still on the device. Wait for it to
 drain, or restart the backend, and then Flush.
 
+The default OmniVoice engine is quicker to let go: a cancelled or timed-out
+render stops after the decoding step it is on. Only a step that is itself stuck
+keeps the device.
+
+A `/generate` request is cancelled when its client disconnects, streamed or not.
+An unfinished take is not saved to history, so keep the connection open until
+the audio arrives. The paired phone apps are the exception: a phone drops its
+connection when it locks, so its take is finished and saved to history.
+
 Audiobook and Stories chapters are the exception: an abandoned chapter does
 not start another chunk. It stops using the GPU once the chunk it is rendering
 returns. A chunk that is itself stalled still holds the device until it returns.
@@ -208,8 +217,10 @@ reuses every finished line. It re-renders only the line that was interrupted.
 A render that keeps finishing chunks (a long Generate text or an audiobook
 chapter) is not abandoned when it reaches its budget. It gets extra time while
 chunks keep landing, up to three times its own budget or 30 minutes, whichever
-is longer (#2287). A render that finishes no chunk within 5 minutes after its
-budget is still abandoned. Finishing a chapter counts too: joining, watermarking
+is longer (#2287). With the default OmniVoice engine, each decoding step inside
+a chunk counts as well, so one long chunk on a slow computer keeps its extra
+time. A render that reports no progress for 5 minutes is still abandoned once
+its budget is used up. Finishing a chapter counts too: joining, watermarking
 and writing it report progress, so a long chapter is not dropped after its last
 chunk (#4903).
 
@@ -401,6 +412,13 @@ end-to-end wall clock including delivery, and `rtf` is *synthesis* time
 divided by generated-audio duration — measured around the render calls only,
 so a slow client cannot inflate it. The backend log records the same values, so a slow first chunk is
  distinguishable from a fast first chunk followed by a long render.
+
+Streamed speech starts with short pieces: up to about 200 characters, then up to
+about 400, then the normal size, each ending at a sentence end. Text without a
+sentence end in reach, a request with a smaller `max_chunk_chars` or an explicit
+`duration`, and a designed voice with no reference clip are split as usual. A
+long streamed take therefore differs slightly from a non-streamed one made with
+the same seed.
 
 ## Things that look like knobs but aren't
 
