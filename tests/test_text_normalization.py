@@ -66,6 +66,19 @@ _CHANGE_CASES = [
     ("English", "a $3 Trillion economy", "a three Trillion dollars economy"),
     ("English", "about $250 thousand", "about two hundred and fifty thousand dollars"),
     ("English", "up to $2.50 million", "up to two point five million dollars"),
+    # Before a scale word the decimals are not cents, so any count is read.
+    ("English", "a $1.5 million deal", "a one point five million dollars deal"),
+    ("English", "worth £2.3 billion.", "worth two point three billion pounds."),
+    ("English", "€1.234 million", "one point two three four million euros"),
+    ("English", "$0.5 million", "zero point five million dollars"),
+    ("English", "$1.05 million", "one point zero five million dollars"),
+    ("English", "$1.0 million", "one million dollars"),
+    ("English", "$1.5 billion dollars", "one point five billion dollars"),
+    ("English", "$1.5 million-$2.5 million",
+     "one point five million dollars-two point five million dollars"),
+    ("English", "$1.5-2 million", "$1.5-2 million"),
+    ("English", "a $1.5 millionaire", "a $1.5 millionaire"),
+    ("English", "a $1.5 million-dollar deal", "a $1.5 million-dollar deal"),
     ("English", "a $5 millionaire", "a five dollars millionaire"),
     ("English", "worth $5 million dollars", "worth five million dollars"),
     ("English", "worth $5\nmillion today", "worth five million dollars today"),
@@ -171,6 +184,13 @@ _CHANGE_CASES = [
     ("Portuguese", "ganhou R$ 2.000.000,00", "ganhou dois milhões de reais"),
     ("Portuguese", "ganhou R$ 5 milhões", "ganhou cinco milhões de reais"),
     ("Portuguese", "ganhou R$ 1 milhão", "ganhou um milhão de reais"),
+    ("Portuguese", "ganhou R$ 1,5 milhão", "ganhou um vírgula cinco milhão de reais"),
+    ("Portuguese", "R$ 2,3 bilhões de reais", "dois vírgula três bilhões de reais"),
+    ("Portuguese", "R$ 1,5 mil", "um vírgula cinco mil reais"),
+    ("Portuguese", "custa R$ 1,5", "custa R$ 1,5"),
+    # Exact even where a float would round the last digit.
+    ("Portuguese", "R$ 300.000.000,000003 mil",
+     "trezentos milhões vírgula zero zero zero zero zero três mil reais"),
     ("Portuguese", "ganhou R$ 3 bilhões", "ganhou três bilhões de reais"),
     ("Portuguese", "ganhou R$ 1.500 milhões", "ganhou mil e quinhentos milhões de reais"),
     ("Portuguese", "custa R$ 2 mil", "custa dois mil reais"),
@@ -683,6 +703,21 @@ def test_long_runs_and_many_controls_stay_fast(raw):
     start = time.perf_counter()
     _strip_markdown_emphasis(raw)
     assert time.perf_counter() - start < 10
+
+
+def test_long_run_of_three_digit_numbers_stays_fast():
+    """A run of 3-digit groups without "000" was rescanned from each group, so
+    this text took over 20 s. The 10 s bound only trips on quadratic blowup."""
+    import time
+    raw = "123 " * 25000
+    start = time.perf_counter()
+    assert normalize_text(raw, "English").split(" one ")[0] == "one hundred and twenty-three"
+    assert time.perf_counter() - start < 10
+
+
+def test_space_group_ends_at_the_last_000_of_a_longer_run():
+    assert normalize_text("123 456 000 123 456", "English") == (
+        "123 456 000 one hundred and twenty-three four hundred and fifty-six")
 
 
 # ── Toggle: default ON + env override ────────────────────────────────────────

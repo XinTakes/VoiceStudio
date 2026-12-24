@@ -2516,8 +2516,9 @@ def should_preload_tts_asr() -> bool:
     TTS and ASR together, which can leave the desktop waiting indefinitely at
     model startup. Recognition engines remain available through lazy loading.
     """
-    preload_requested = _env_flag("OMNIVOICE_PRELOAD_TTS_ASR")
-    return True if preload_requested else False
+    from services.asr_switch import asr_enabled, tts_asr_preload_requested
+
+    return tts_asr_preload_requested() and asr_enabled()
 
 
 def _is_incomplete_cache_error(exc: BaseException) -> bool:
@@ -3267,7 +3268,13 @@ def _load_model_sync():
                 raise
             _model = _recover_corrupt_weights(e_corrupt)
 
-        if preload_asr:
+        # A clone without a transcript may load a recognizer: only while the
+        # speech-to-text switch is on (#4959).
+        from services.asr_switch import asr_enabled
+
+        _model.reference_asr_allowed = asr_enabled
+
+        if preload_asr and asr_enabled():  # it may have been turned off meanwhile
             # Keep ASR outside `from_pretrained`: if its separate HF cache is
             # corrupt, it must never be mistaken for the TTS checkpoint and
             # trigger a second multi-GB TTS load/re-download (CodeRabbit).
@@ -3282,6 +3289,8 @@ def _load_model_sync():
                     "and install it again; or set OMNIVOICE_PRELOAD_TTS_ASR=0 "
                     "to stop preloading it alongside TTS."
                 ) from asr_exc
+            if not asr_enabled():  # turned off while it loaded
+                _model.release_reference_asr()
 
         # FlashInfer opt-in (upstream k2-fsa port): packed CFG attention +
         # fused kernels, ~2x on upstream's benchmarks. Applied INSTEAD of
@@ -3618,6 +3627,10 @@ def _load_model_exclusive(
         if model is not None:
             # A load that finished while we waited.
             return model
+        # The job was stopped or timed out while it waited here. Its load would
+        # hold this lock with no one left to mark it stuck.
+        from services.inference_cancellation import raise_if_cancelled
+        raise_if_cancelled()
         # Wait out any reference-ASR hold (integrated Arc) and register as an
         # in-flight load so a new hold's admission waits for us. Atomic with
         # the hold count, so a hold cannot start between check and load.
@@ -3976,8 +3989,12 @@ def _checkpoint_in_local_cache(checkpoint: str) -> bool:
         # first generate. The cache root is left to huggingface_hub, exactly as
         # the loader resolves it, so the two can never disagree.
         revision = omnivoice_pin_kwargs(checkpoint).get("revision")
-        snapshot_download(checkpoint, local_files_only=True, revision=revision)
-        return True
+        path = snapshot_download(checkpoint, local_files_only=True, revision=revision)
+        # An interrupted install leaves the folder behind, and huggingface_hub
+        # may return it. Loading that would finish the download at startup.
+        from services.model_catalogue import catalogue_entry, snapshot_is_complete
+
+        return snapshot_is_complete(catalogue_entry(checkpoint) or {"repo_id": checkpoint}, path)
     except Exception:
         return False
 

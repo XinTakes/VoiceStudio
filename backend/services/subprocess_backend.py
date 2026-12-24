@@ -254,6 +254,9 @@ def exclusive_engine(engine_id: str):
     from services import engine_removal
 
     with engine_removal.removing(engine_id):
+        if engine_removal.in_use(engine_id):
+            yield False
+            return
         held = []
         try:
             for backend in list(_LIVE_BACKENDS):
@@ -459,6 +462,8 @@ class SubprocessBackend(TTSBackend):
         # which way it failed (#2026).
         self._stderr_tail: collections.deque = collections.deque(maxlen=_STDERR_TAIL_LINES)
         self._last_recv_timed_out = False
+        # (process, proof) from the last audio reply: which model files made it.
+        self.last_model_proof: Optional[tuple] = None
         # Monotonic timestamp of the last sidecar activity, for the idle reaper
         # (parity Action 13). Registered in the weak live-backend set so the
         # reaper can find this instance's sidecar.
@@ -476,6 +481,30 @@ class SubprocessBackend(TTSBackend):
     def _touch(self) -> None:
         """Mark the sidecar as just-used so the idle reaper leaves it alone."""
         self._last_used = time.monotonic()
+
+    def loaded_model_proof(self, since: Optional[tuple] = None) -> Optional[dict]:
+        """Files behind the sidecar's latest speech: ``{"folder", "digest"}``.
+
+        ``{}`` when it spoke but cannot prove which files it loaded. ``since``
+        is ``last_model_proof`` from before the caller's own work: speech made
+        after it keeps its proof even if that sidecar has quit. Older proof
+        counts only while its sidecar still runs; otherwise None (not loaded).
+        """
+        seen = self.last_model_proof
+        if seen is None:
+            return None
+        if seen is since and (seen[0] is not self._proc or seen[0] is None or seen[0].poll() is not None):
+            return None
+        return seen[1] if isinstance(seen[1], dict) else {}
+
+    def model_folder(self) -> Optional[str]:
+        """The folder the next load will read, when known without loading."""
+        return None
+
+    def default_reference(self) -> Optional[str]:
+        """The clip a line without a voice is spoken in, when it is a file
+        outside ``model_folder()``. Replacing it changes the voice."""
+        return None
 
     def _validate_generate_authorization(self) -> None:
         """Revalidate subclass-specific authorization after queueing.
@@ -1081,6 +1110,9 @@ class SubprocessBackend(TTSBackend):
                             and self._retry_changed_download_endpoint(proc, reply)):
                         continue
                     break
+                if reply.get("op") == "audio":
+                    # Under the lock, so replies record their proof in order.
+                    self.last_model_proof = (proc, reply.get("model_proof"))
             if reply.get("op") == "error":
                 from core.scrub import scrub_text
 

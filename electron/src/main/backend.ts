@@ -1,4 +1,6 @@
+import { assertOutsideAppFolder, isInAppFolder } from './app-folder';
 import { renameSyncWithRetry } from './rename-retry';
+import { replaceFileSync } from './replace-file-sync';
 import { localDataIdentity } from './local-data-identity';
 import { decideMissingRuntime, runtimeWasInstalled } from './runtime-repair';
 import { windowsRocmInstalled, windowsRocmRequested } from './runtime-windows-rocm';
@@ -497,11 +499,11 @@ function writeRuntimeLocation(
 ): void {
   const locationFile = join(app.getPath('userData'), RUNTIME_LOCATION_FILE);
   mkdirSync(dirname(locationFile), { recursive: true });
-  writeFileSync(
-    locationFile,
-    JSON.stringify({ root: resolve(root), owned, scoped, existing }),
-    'utf8',
-  );
+  // An unreadable record means "default folder", so a cut-off save would forget the
+  // chosen drive and set up again from scratch.
+  replaceFileSync(locationFile, JSON.stringify({ root: resolve(root), owned, scoped, existing }), {
+    mode: 0o644,
+  });
 }
 
 function sameStoredRoot(root: string): RuntimeLocationConfig | null {
@@ -534,9 +536,13 @@ function scopedRuntimeRoot(): string | null {
 
 function selectedRuntimeRoot(parent: string): string {
   const selected = resolve(parent);
-  return basename(selected).toLocaleLowerCase('en-US') === 'voicestudio'
-    ? selected
-    : join(selected, 'VoiceStudio');
+  if (basename(selected).toLocaleLowerCase('en-US') === 'voicestudio') return selected;
+  const root = join(selected, 'VoiceStudio');
+  // The app is often installed there: D: was chosen in the installer and again here.
+  // The last part stays VoiceStudio, the name every cleanup path recognises as ours.
+  return isInAppFolder(root) && !isInAppFolder(selected)
+    ? join(selected, 'VoiceStudio Data', 'VoiceStudio')
+    : root;
 }
 
 /** File-manager metadata a new folder can hold; it is not another installation's data. */
@@ -2403,6 +2409,7 @@ export class BackendSupervisor extends EventEmitter<{
       throw new Error('runtime_location_unavailable');
     const defaultRoot = defaultRuntimeRoot();
     const root = parent === null ? defaultRoot : selectedRuntimeRoot(parent);
+    if (parent !== null) assertOutsideAppFolder(root);
     const locationFile = join(app.getPath('userData'), RUNTIME_LOCATION_FILE);
     if (samePath(root, defaultRoot)) {
       rmSync(locationFile, { force: true });

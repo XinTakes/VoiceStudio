@@ -576,6 +576,16 @@ def _own_source_slice(job: dict, segment_id: str | None) -> dict | None:
     return None
 
 
+def _saved_cue(rows: list, sid) -> dict | None:
+    """The saved cue ``sid`` came from. The editor names the halves of a split
+    cue ``<id>_a`` and ``<id>_b`` and saves them only after a render."""
+    by_id = {str(row.get("id")): row for row in rows if isinstance(row, dict)}
+    sid = str(sid)
+    while sid not in by_id and sid[-2:] in ("_a", "_b"):
+        sid = sid[:-2]
+    return by_id.get(sid)
+
+
 def _source_slice_for_window(job, sid, start, end, stage_dir):
     """Match a clipped source window, re-cropping safely when the cue was edited."""
     import math
@@ -595,7 +605,7 @@ def _source_slice_for_window(job, sid, start, end, stage_dir):
     # timeline resize can leave their saved paths intact. Recut only from
     # source media that the existing job has already admitted.
     rows = job.get("segments") or []
-    row = next((row for row in rows if str(row.get("id")) == str(sid)), None)
+    row = _saved_cue(rows, sid)
     if row is None:
         return None
     source_path = job.get("vocals_path") or job.get("audio_path")
@@ -1527,6 +1537,7 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
 
         _model_fp_memo: list = []
         _model_load_proof: list = []
+        _proof_before_render = getattr(backend, "last_model_proof", None)
 
         def _model_folder_fingerprint():
             """Checkpoint/file proof for engines with immutable load metadata.
@@ -1537,34 +1548,52 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
             model can first load while this render is synthesizing a segment.
             """
             try:
-                from core.model_fingerprint import tree_fingerprint
+                from core.model_fingerprint import fingerprint_digest, tree_fingerprint
 
-                if engine_id not in ("omnivoice", "cosyvoice") or getattr(backend, "runs_out_of_process", False):
+                is_omnivoice = engine_id in ("omnivoice", "omnivoice-subprocess")
+                isolated = getattr(backend, "runs_out_of_process", False)
+                if isolated:
+                    # Engines in their own process (OmniVoice on Apple GPUs,
+                    # VoxCPM2, Qwen3-TTS, CosyVoice, IndexTTS) report the files they loaded with
+                    # every reply; one that reports nothing renders normally.
+                    report = getattr(backend, "loaded_model_proof", None)
+                    if not callable(report):
+                        return True, None, None
+                    resident = report(_proof_before_render)
+                    loaded_checkpoint = (resident or {}).get("folder")
+                elif is_omnivoice or engine_id == "cosyvoice":
+                    resident = getattr(backend, "_model", None)
+                    loaded_checkpoint = (getattr(resident, "_voicestudio_proof_folder", None)
+                                         or getattr(resident, "_voicestudio_checkpoint", None))
+                else:
                     return True, None, None
-                resident = getattr(backend, "_model", None)
-                loaded_checkpoint = (getattr(resident, "_voicestudio_proof_folder", None)
-                                     or getattr(resident, "_voicestudio_checkpoint", None))
                 if resident is not None and not loaded_checkpoint:
                     return True, None, None
                 if not _model_fp_memo:
                     if loaded_checkpoint:
                         checkpoint = loaded_checkpoint
-                    elif engine_id == "omnivoice":
+                    elif is_omnivoice:
                         from services.model_manager import resolve_omnivoice_checkpoint
+                        from services.omnivoice_checkpoint import checkpoint_proof_folder, omnivoice_pin_kwargs
 
+                        # Nothing is loaded yet, as after a restart: the pinned
+                        # download names the exact files the next load will use.
                         checkpoint = resolve_omnivoice_checkpoint()
+                        checkpoint = checkpoint_proof_folder(
+                            checkpoint, omnivoice_pin_kwargs(checkpoint)) or checkpoint
                     else:
-                        resolve_folder = getattr(backend, "_resolved_model_dir", None)
+                        resolve_folder = getattr(
+                            backend, "model_folder" if isolated else "_resolved_model_dir", None)
                         checkpoint = resolve_folder() if callable(resolve_folder) else None
                         if not checkpoint:
-                            raise ValueError("CosyVoice weights directory unavailable")
+                            raise ValueError("model weights directory unavailable")
                     folder = checkpoint if os.path.isabs(checkpoint) or os.path.isdir(checkpoint) else None
                     if not folder:
                         # A mutable Hub repo name does not identify its loaded
                         # snapshot or tokenizer files across backend restarts.
                         return True, None, None
                     checkpoint = os.path.realpath(folder)
-                    if engine_id == "omnivoice" and not os.path.isdir(os.path.join(checkpoint, "audio_tokenizer")):
+                    if is_omnivoice and not os.path.isdir(os.path.join(checkpoint, "audio_tokenizer")):
                         return True, None, None
                     fp = tree_fingerprint(checkpoint)
                     files = fp[1] if len(fp) > 1 else None
@@ -1573,21 +1602,28 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
                     _model_fp_memo.append(result)
                 if resident is not None:
                     checkpoint, fp = _model_load_proof[0]
-                    if os.path.realpath(loaded_checkpoint) != checkpoint or (
-                        getattr(resident, "_voicestudio_weights_fingerprint", None) != fp
-                    ):
+                    proven = (
+                        resident.get("digest") == fingerprint_digest(fp) if isolated
+                        else getattr(resident, "_voicestudio_weights_fingerprint", None) == fp
+                    )
+                    if os.path.realpath(loaded_checkpoint) != checkpoint or not proven:
                         return True, None, None
                 return _model_fp_memo[0]
             except Exception as err:  # noqa: BLE001
                 logger.debug("model folder fingerprint skipped: %s", type(err).__name__)
                 return True, None, None
 
+        def _spoken_reference(prepared: dict) -> str | None:
+            """The clip that decides the voice, including an engine's own default."""
+            default = getattr(backend, "default_reference", None)
+            return prepared.get("ref_audio") or (default() if callable(default) else None)
+
         def _resume_key_for(prepared: dict) -> str | None:
             """Digest of everything that decides this segment's audio, or None."""
             has_folder, folder_fp, checkpoint = _model_folder_fingerprint()
             if has_folder and folder_fp is None:
                 return None
-            ref_audio = prepared.get("ref_audio")
+            ref_audio = _spoken_reference(prepared)
             ref_hash = dub_resume.hash_reference_file(ref_audio, _ref_hash_memo)
             if ref_audio and ref_hash is None:
                 return None
@@ -1677,7 +1713,7 @@ async def _run_dub(requested_job_id: str, req: DubRequest, *, planning: bool = F
 
         def _reference_revision(prepared: dict) -> tuple | None:
             """Capture the file revisions used for synthesis or review."""
-            paths = [prepared["ref_audio"], prepared.get("review_reference"),
+            paths = [_spoken_reference(prepared), prepared.get("review_reference"),
                      *prepared.get("review_peers", ())]
             revisions = []
             try:
