@@ -1002,6 +1002,9 @@ def test_multi_stream_limits_refuse_new_text_and_keep_accepted_replies(client, e
         for close in ("close_context", "close_socket"):
             ws.send_json({"text": "far too much text", "context_id": "a", close: True})
             assert ws.receive_json()["error"] == "text_too_long"
+        ws.send_json({"text": "far too much text", "context_id": "new"})
+        assert ws.receive_json()["error"] == "text_too_long"
+        assert ws.receive_json() == {"isFinal": True, "contextId": "new"}
         ws.send_json({"text": " friend", "context_id": "a", "close_context": True})
         assert _until_final(ws, "a") == ["Hello there friend"]
 
@@ -1041,6 +1044,20 @@ def test_multi_stream_a_slow_sentence_is_not_a_quiet_client(client, monkeypatch)
         time.sleep(0.2)
         release.set()
         assert _until_final(ws, "a") == ["One.", "Two."]
+
+
+def test_multi_stream_refuses_text_for_a_closing_reply(client, monkeypatch):
+    _, started, release = _held_segment(monkeypatch)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "One.", "context_id": "a", "close_context": True})
+        assert started.wait(10)
+        ws.send_json({"text": "Two.", "context_id": "a", "close_socket": True})
+        refused = ws.receive_json()
+        assert (refused["error"], refused["contextId"]) == ("context_closing", "a")
+        release.set()
+        assert _until_final(ws, "a") == ["One."]
+        ws.send_json({"text": "Two.", "context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Two."]
 
 
 def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch):
