@@ -685,14 +685,20 @@ def test_timed_stream_lines_stay_short_and_join_to_the_whole_take(seconds, chars
 
     ec = importlib.import_module("api.routers.elevenlabs_compat")
     audio = bytes(range(256)) * (seconds * 48_000 // 256) + b"\x01\x02"
-    times = [i / 1000 for i in range(chars)]
+    # A pause first, so an even split would put characters with the wrong audio.
+    times = [seconds * (0.5 + i / chars / 2) for i in range(chars)]
     alignment = {"characters": ["\u5f20"] * chars, "character_start_times_seconds": times,
                  "character_end_times_seconds": times}
-    raw = list(ec._timed_lines(audio, alignment))
+    raw = list(ec._timed_lines(audio, alignment, seconds))
     assert max(map(len, raw)) < 128 * 1024 and all(line.endswith(b"\n") for line in raw)
     lines = [_json.loads(line) for line in raw]
     pieces = [base64.b64decode(line["audio_base64"]) for line in lines]
     assert b"".join(pieces) == audio and all(len(piece) % 2 == 0 for piece in pieces)
+    heard = 0
+    for line, piece in zip(lines, pieces):
+        begins, heard = heard / 48_000, heard + len(piece)
+        for start in (line["alignment"] or {}).get("character_start_times_seconds", []):
+            assert begins - 0.01 <= start <= heard / 48_000 + 0.01
     for key, values in alignment.items():
         assert [v for line in lines for v in (line["alignment"] or {key: []})[key]] == values
 
