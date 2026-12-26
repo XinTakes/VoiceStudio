@@ -188,3 +188,16 @@ def test_longer_slices_never_pass_the_limit_by_a_sample():
     picked = [(i, {"start": a, "end": b, "text": "x"}) for i, (a, b, _) in enumerate(lines)]
     out = speaker_clone._concat_slices(audio, sr, picked, [seg for _, seg in picked])
     assert out.size <= speaker_clone.MAX_REF_DURATION_S * sr
+
+
+@pytest.mark.parametrize("lines, kept", [
+    ([(0.0, 7.5), (8.0, 15.49)], 1),  # 14.99 s of speech, 15.01 s with the gap
+    ([(0.0, 7.5), (8.0, 15.47)], 2),
+])
+def test_the_gap_between_slices_counts_toward_the_limit(tmp_path, monkeypatch, lines, kept):
+    monkeypatch.setattr(speaker_clone, "IDEAL_REF_DURATION_S", 14.0)
+    vocals = _voiced(tmp_path, *lines)
+    segs = [{"start": a, "end": b, "text": "x", "speaker_id": "A"} for a, b in lines]
+    clone = speaker_clone.extract_speaker_clones(vocals, segs, str(tmp_path / "refs"))["A"]
+    assert clone["source_count"] == kept
+    assert clone["duration"] <= speaker_clone.MAX_REF_DURATION_S

@@ -64,6 +64,10 @@ ADJACENT_TURN_GUARD_S = 0.3
 # MIN_SEGMENT_REF_DURATION_S, the same floor a single-line reference needs.
 FALLBACK_MIN_SLICE_S = 0.8
 
+# Silence between joined slices. It counts toward MAX_REF_DURATION_S too: a
+# reference over the limit is refused for the speaker's other lines.
+SLICE_GAP_S = 0.02
+
 # Speech recognition often ends a line before its last word does. The slice
 # then stops mid-word while its transcript names the whole word, and the engine
 # speaks the missing part in the dub. A slice that ends in speech runs on to the
@@ -458,7 +462,8 @@ def _pick_reference_slices(
         dur = _dur((idx, seg))
         if dur < MIN_SLICE_DURATION_S:
             continue
-        if total + dur > MAX_REF_DURATION_S and picked:
+        # A millisecond to spare: every slice is rounded to whole samples.
+        if picked and total + dur + SLICE_GAP_S * len(picked) > MAX_REF_DURATION_S - 0.001:
             # Ranking is no longer duration-monotonic, so a later (shorter or
             # adjacent) slice may still fit — skip, don't stop.
             continue
@@ -548,7 +553,8 @@ def _pick_short_turn_slices(
     total = 0.0
     for idx, seg in candidates:
         dur = seg["end"] - seg["start"]
-        if total + dur > MAX_REF_DURATION_S and picked:
+        # A millisecond to spare: every slice is rounded to whole samples.
+        if picked and total + dur + SLICE_GAP_S * len(picked) > MAX_REF_DURATION_S - 0.001:
             continue
         picked.append((idx, seg))
         total += dur
@@ -566,7 +572,7 @@ def _concat_slices(
     """Concatenate the picked segment audio slices into one reference array."""
     parts: list[np.ndarray] = []
     # Samples the slices and the pads between them leave free under the cap.
-    room = int(MAX_REF_DURATION_S * sr) - int(0.02 * sr) * (len(picked) - 1) - sum(
+    room = int(MAX_REF_DURATION_S * sr) - int(SLICE_GAP_S * sr) * (len(picked) - 1) - sum(
         int(float(seg.get("end", 0.0)) * sr) - int(float(seg.get("start", 0.0)) * sr)
         for _, seg in picked)
     for _, seg in picked:
@@ -586,7 +592,7 @@ def _concat_slices(
         return np.zeros(0, dtype=np.float32)
     # A 20 ms silence pad between slices keeps the TTS reference clean and
     # gives the phoneme aligner something to anchor on at the boundary.
-    gap = np.zeros(int(0.02 * sr), dtype=np.float32)
+    gap = np.zeros(int(SLICE_GAP_S * sr), dtype=np.float32)
     out: list[np.ndarray] = []
     for i, part in enumerate(parts):
         if i > 0:
