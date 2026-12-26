@@ -985,11 +985,71 @@ def test_multi_stream_says_what_is_left_when_the_client_goes_quiet(client, engin
         assert ws.receive()["type"] == "websocket.close"
 
 
-def test_multi_stream_limits_open_replies(client, engine):
+def test_multi_stream_limits_refuse_new_text_and_keep_accepted_replies(client, engine, monkeypatch):
+    monkeypatch.setattr(_el(), "_WS_MAX_CONTEXTS", 1)
+    monkeypatch.setattr(_el(), "_WS_MAX_PENDING_CHARS", 20)
     with client.websocket_connect(_MULTI.format("default")) as ws:
-        for i in range(_el()._WS_MAX_CONTEXTS + 1):
-            ws.send_json({"text": "word", "context_id": str(i)})
-        assert ws.receive_json()["error"] == "max_active_contexts_exceeded"
+        ws.send_json({"text": "Hello there", "context_id": "a"})
+        ws.send_json({"text": "word", "context_id": "b"})
+        refused = ws.receive_json()
+        assert (refused["error"], refused["contextId"]) == ("max_active_contexts_exceeded", "b")
+        assert ws.receive_json() == {"isFinal": True, "contextId": "b"}
+        ws.send_json({"text": "far too much text", "context_id": "a"})
+        assert ws.receive_json()["error"] == "text_too_long"
+        ws.send_json({"context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Hello there"]
+
+
+def _slow_segment(monkeypatch, seconds):
+    import asyncio
+
+    log = []
+
+    async def segment(_voice, text, *_a):
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            log.append("cancelled")
+            raise
+        log.append(text)
+        return {"audio": "AAA=", "normalizedAlignment": {"chars": list(text)}}
+
+    monkeypatch.setattr(_el(), "_ws_segment", segment)
+    return log
+
+
+def test_multi_stream_a_slow_sentence_is_not_a_quiet_client(client, monkeypatch):
+    import time
+
+    monkeypatch.setattr(_el(), "_WS_MIN_IDLE_S", 0.1)
+    _slow_segment(monkeypatch, 1.0)
+    with client.websocket_connect(_MULTI.format("default") + "&inactivity_timeout=0.1") as ws:
+        ws.send_json({"text": "One. ", "context_id": "a"})
+        time.sleep(0.5)
+        ws.send_json({"text": "Two. ", "context_id": "a"})
+        ws.send_json({"context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["One.", "Two."]
+
+
+def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch):
+    """Stopping a separate-process engine mid-sentence makes the next one wait
+    for it to load; LiveKit reconnects after ten seconds and never got sound."""
+    import time
+
+    from fastapi import FastAPI
+
+    log = _slow_segment(monkeypatch, 0.5)
+    app = FastAPI()
+    app.include_router(_el().router)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(_MULTI.format("default")) as ws:
+            ws.send_json({"text": "One. Two. ", "context_id": "a"})
+            time.sleep(0.2)
+        deadline = time.monotonic() + 5
+        while not log and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.7)
+    assert log == ["One."]  # finished, and nothing more was started
 
 
 def test_a_new_reply_does_not_wait_for_an_interrupted_one():

@@ -1709,6 +1709,8 @@ async def text_to_speech_stream_input(
 #: have text to speak count here too.
 _WS_MAX_CONTEXTS = 16
 _WS_MAX_PENDING_CHARS = 100_000
+#: Speakers whose client left, kept until their current sentence is done.
+_leaving_speakers: set = set()
 _ENDS_A_SENTENCE = re.compile(r"[.!?\u2026\u3002\uff01\uff1f][\"'\u201d\u2019\u300d\u300f)\]]*\s*$")
 
 
@@ -1721,6 +1723,12 @@ class _SpeechContext:
         self.ready: list[str] = []
         self.closing = False
         self.served = 0
+
+
+def _speaker_left(speaker) -> None:
+    _leaving_speakers.discard(speaker)
+    if not speaker.cancelled():
+        speaker.exception()  # seen: the client left while it was being answered
 
 
 def _next_context(contexts: dict[str, _SpeechContext]) -> Optional[str]:
@@ -1769,11 +1777,12 @@ async def text_to_speech_multi_stream_input(
     timeout = min(max(inactivity_timeout, _WS_MIN_IDLE_S), 180.0)
     contexts: dict[str, _SpeechContext] = {}
     wake = asyncio.Event()
-    ending = False
+    ending = gone = speaking = False
 
     async def speak() -> None:
+        nonlocal speaking
         turn = 0
-        while True:
+        while not gone:
             cid = _next_context(contexts)
             if cid is None:
                 if ending and not contexts:
@@ -1788,6 +1797,7 @@ async def text_to_speech_multi_stream_input(
                 continue
             turn += 1
             context.served = turn
+            speaking = True
             try:
                 frame = await _ws_segment(voice_id, context.ready.pop(0), context.settings,
                                           model_id, language_code, output_format)
@@ -1797,6 +1807,10 @@ async def text_to_speech_multi_stream_input(
             except Exception:  # noqa: BLE001 - one reply fails, the conversation goes on
                 logger.exception("Live speech failed")
                 frame = {"message": "Speech could not be generated.", "error": "internal_error", "code": 1011}
+            finally:
+                speaking = False
+            if gone:
+                return
             if "error" in frame:
                 context.ready, context.buffer, context.closing = [], "", True
             await websocket.send_json({**frame, "contextId": cid})
@@ -1806,9 +1820,9 @@ async def text_to_speech_multi_stream_input(
         context.ready += ready
         context.closing = True
 
-    async def refuse(error: str, message: str) -> None:
-        await websocket.send_json({"message": message, "error": error, "code": 1008})
-        await websocket.close(code=1008)
+    async def refuse(cid: str, error: str, message: str) -> None:
+        """Refuse one message; the replies already accepted go on."""
+        await websocket.send_json({"message": message, "error": error, "code": 1008, "contextId": cid})
 
     speaker = asyncio.create_task(speak())
     try:
@@ -1816,8 +1830,8 @@ async def text_to_speech_multi_stream_input(
             try:
                 message = await asyncio.wait_for(websocket.receive_json(), timeout=timeout)
             except asyncio.TimeoutError:
-                if any(context.ready or context.closing for context in contexts.values()):
-                    continue  # still speaking
+                if speaking or any(context.ready or context.closing for context in contexts.values()):
+                    continue
                 if contexts:  # the client forgot them: say what is left
                     for context in contexts.values():
                         close(context)
@@ -1833,10 +1847,16 @@ async def text_to_speech_multi_stream_input(
             cid = str(message.get("context_id") or message.get("contextId") or "default")
             text = message.get("text") if isinstance(message.get("text"), str) else ""
             context = contexts.get(cid)
+            waiting = sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values())
+            if text and waiting + len(text) > _WS_MAX_PENDING_CHARS:
+                await refuse(cid, "text_too_long", "Too much text is waiting to be spoken.")
+                text = ""
             if context is None and text and not ending:
                 if len(contexts) >= _WS_MAX_CONTEXTS:
-                    await refuse("max_active_contexts_exceeded", "Too many replies are open on this connection.")
-                    return
+                    await refuse(cid, "max_active_contexts_exceeded",
+                                 "Too many replies are open on this connection.")
+                    await websocket.send_json({"isFinal": True, "contextId": cid})
+                    continue
                 context = contexts[cid] = _SpeechContext()
             if context is not None and not context.closing:
                 if isinstance(message.get("voice_settings"), dict):
@@ -1845,9 +1865,6 @@ async def text_to_speech_multi_stream_input(
                     except ValueError:
                         context.settings = None
                 context.buffer += text
-                if sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values()) > _WS_MAX_PENDING_CHARS:
-                    await refuse("text_too_long", "Too much text is waiting to be spoken.")
-                    return
                 flush = bool(message.get("flush")) or (
                     auto_mode and _ENDS_A_SENTENCE.search(context.buffer) is not None)
                 ready, context.buffer = take_ready_text(context.buffer, flush=flush)
@@ -1864,8 +1881,13 @@ async def text_to_speech_multi_stream_input(
     except (WebSocketDisconnect, RuntimeError):
         return  # the client left
     finally:
-        if not speaker.cancel() and not speaker.cancelled():
-            speaker.exception()  # seen: the client left mid-reply
+        # A client that gave up on a slow sentence is about to connect again.
+        # Cancelling it here would stop the engine's process, and the next
+        # sentence would wait for the engine to load.
+        gone = True
+        wake.set()
+        _leaving_speakers.add(speaker)
+        speaker.add_done_callback(_speaker_left)
 
 
 router.include_router(_http)
