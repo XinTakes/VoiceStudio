@@ -8,7 +8,7 @@ admission, pronunciation dictionaries and the synthetic-audio watermark behave
 exactly as they do on ``/v1/audio/speech``.
 
 Supported: text to speech (``/v1/text-to-speech/{voice_id}``, ``/stream``,
-``/with-timestamps`` and the ``/stream-input`` WebSocket, every ``output_format`` family), speech to text (``/v1/speech-to-text``), the
+``/with-timestamps`` and the ``/stream-input`` and ``/multi-stream-input`` WebSockets, every ``output_format`` family), speech to text (``/v1/speech-to-text``), the
 voice changer (``/v1/speech-to-speech/{voice_id}``), sound effects
 (``/v1/sound-generation``), voice isolation (``/v1/audio-isolation``),
 multi-voice dialogue (``/v1/text-to-dialogue``), dubbing (``/v1/dubbing``),
@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.dependencies import require_admin, require_consumer
+from core.failure import InvalidMediaFileError, NoAudioTrackError, media_error_detail
 
 logger = logging.getLogger("omnivoice.elevenlabs_compat")
 
@@ -101,12 +102,18 @@ def _message(detail: Any) -> str:
     return json.dumps(detail, default=str)
 
 
-def _error_response(exc: StarletteHTTPException) -> JSONResponse:
+def _error_response(exc: StarletteHTTPException, method: str) -> JSONResponse:
     detail = {"status": _status_slug(exc), "message": _message(exc.detail)}
     if isinstance(exc.detail, dict):
         # Keep VoiceStudio's machine fields (e.g. the missing ASR model).
         detail.update({k: v for k, v in exc.detail.items() if k not in detail})
-    return JSONResponse(status_code=exc.status_code, content={"detail": detail},
+    # ElevenLabs' SDKs repeat a 409, and an uploaded file is already read by then:
+    # the second answer ("field required") hid the real reason. A missing model
+    # stays missing, so answer with a status they show at once.
+    status = 400 if exc.status_code == 409 and method == "POST" else exc.status_code
+    status = {"voice_not_found": 404, "no_audio_track": 422, "invalid_media_file": 422}.get(
+        detail["status"], status)
+    return JSONResponse(status_code=status, content={"detail": detail},
                         headers=getattr(exc, "headers", None))
 
 
@@ -121,7 +128,9 @@ class ElevenLabsErrorRoute(APIRoute):
             try:
                 return await handler(request)
             except StarletteHTTPException as exc:
-                return _error_response(exc)
+                return _error_response(exc, request.method)
+            except (NoAudioTrackError, InvalidMediaFileError) as exc:
+                return _error_response(HTTPException(422, media_error_detail(exc)), request.method)
 
         return route
 
@@ -335,7 +344,7 @@ class TextToSpeechRequest(BaseModel):
     accepted without effect; VoiceStudio's own pronunciation dictionary still
     applies."""
 
-    text: str = Field(..., min_length=1)
+    text: str
     model_id: Optional[str] = Field(default=None, description="'eleven_*' ids use the active engine; a VoiceStudio engine id picks that engine.")
     language_code: Optional[str] = None
     voice_settings: Optional[VoiceSettings] = None
@@ -356,9 +365,15 @@ def _profile_exists(voice_id: str) -> bool:
     return _resolve_voice_profile(voice_id) is not None
 
 
+def _require_text(*texts: str) -> None:
+    if not all(text.strip() for text in texts):
+        raise _error(400, "empty_input", "There is no text to speak.")
+
+
 async def _speech(voice_id: str, body: TextToSpeechRequest, output_format: str, *, stream: bool):
     from api.routers.openai_compat import SpeechRequest, create_speech
 
+    _require_text(body.text)
     family, rate = parse_output_format(output_format)
     if _ELEVENLABS_VOICE_ID_RE.match(voice_id) and not _profile_exists(voice_id):
         raise _error(
@@ -526,7 +541,8 @@ def _voice_entry(voice_id: str, name: str, category: str, *, language: Optional[
         "fine_tuning": None,
         "available_for_tiers": [],
         "high_quality_base_model_ids": [],
-        "verified_languages": [{"language": language}] if language else [],
+        # The JavaScript library refuses the whole list when model_id is missing.
+        "verified_languages": [{"language": language, "model_id": "eleven_multilingual_v2"}] if language else [],
     }
 
 
@@ -847,7 +863,9 @@ async def _ffmpeg_encode(wav, sr: int, family: str, rate: int, bitrate: int) -> 
     ffmpeg = await asyncio.to_thread(_ffmpeg_or_error, family)
     codec, container = ("libmp3lame", "mp3") if family == "mp3" else ("libopus", "ogg")
     # libopus defaults to VBR, where -b:a is only a target; the format names a bitrate.
-    constant = ["-vbr", "off"] if family == "opus" else []
+    # No ID3 tag on MP3: clients join a stream's pieces into one file, and a
+    # strict decoder stops at a tag in the middle, after the first sentence.
+    constant = ["-vbr", "off"] if family == "opus" else ["-id3v2_version", "0"]
     fd, src = tempfile.mkstemp(suffix=".wav")
     os.close(fd)
     try:
@@ -1073,7 +1091,7 @@ _MAX_DIALOGUE_INPUTS = 50
 
 
 class DialogueInput(BaseModel):
-    text: str = Field(..., min_length=1)
+    text: str
     voice_id: str = Field(..., min_length=1)
 
 
@@ -1133,6 +1151,7 @@ async def text_to_dialogue(
     voice profile (or ``default`` / an engine preset)."""
     import numpy as np
 
+    _require_text(*(line.text for line in body.inputs))
     await _ffmpeg_ready(output_format)
     pcm = await _dialogue_pcm(body)
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
@@ -1190,13 +1209,16 @@ async def _recognized_words(samples, language: Optional[str]) -> tuple[list[dict
     return words, "recognized" if words else "estimated"
 
 
-async def _speech_with_timestamps(voice_id: str, body: TextToSpeechRequest, output_format: str) -> JSONResponse:
-    import base64
-
+async def _speech_with_timestamps(
+    voice_id: str, body: TextToSpeechRequest, output_format: str,
+) -> tuple[bytes, dict, str, float]:
+    """The encoded take, its character timings, how they were found, and its
+    length in seconds."""
     import numpy as np
 
     from services.speech_alignment import character_alignment, speech_bounds
 
+    _require_text(body.text)
     await _ffmpeg_ready(output_format)
     resp = await _speech(voice_id, body, "pcm_24000", stream=False)
     pcm = b"".join([chunk async for chunk in resp.body_iterator])
@@ -1207,14 +1229,43 @@ async def _speech_with_timestamps(voice_id: str, body: TextToSpeechRequest, outp
         speech=speech_bounds(samples, _SOURCE_RATE),
     )
     audio = await _tensor_response(samples.reshape(-1, 1), _SOURCE_RATE, output_format)
-    return JSONResponse(
-        {
-            "audio_base64": base64.b64encode(audio.body).decode("ascii"),
-            "alignment": alignment,
-            "normalized_alignment": alignment,
-        },
-        headers={"X-OmniVoice-Alignment": method},
-    )
+    return bytes(audio.body), alignment, method, samples.size / _SOURCE_RATE
+
+
+def _timed_audio(audio: bytes, alignment: Optional[dict]) -> dict:
+    import base64
+
+    return {
+        "audio_base64": base64.b64encode(audio).decode("ascii"),
+        "alignment": alignment,
+        "normalized_alignment": alignment,
+    }
+
+
+#: One line of ``/stream/with-timestamps`` holds at most this much audio and
+#: about this many characters. Clients read line by line, and some refuse a long line:
+#: aiohttp (Pipecat) stops at 512 KB, about 8 seconds of 24 kHz PCM.
+_TIMED_LINE_BYTES = 48_000
+_TIMED_LINE_CHARS = 400
+
+
+def _timed_lines(audio: bytes, alignment: dict, seconds: float):
+    """The take and its timings in order, as short lines of JSON: a piece of
+    audio with the characters that start in it. Times count from the start of
+    the take on every line."""
+    from bisect import bisect_left
+
+    starts = alignment["character_start_times_seconds"]
+    count = max(1, -(-len(audio) // _TIMED_LINE_BYTES), -(-len(starts) // _TIMED_LINE_CHARS))
+    size = -(-len(audio) // count)
+    size += size % 2  # never half a 16-bit sample
+    last = 0
+    for i in range(count):
+        first, ends = last, seconds * (i + 1) * size / max(1, len(audio))
+        last = len(starts) if i == count - 1 else bisect_left(starts, ends, first)
+        part = {key: values[first:last] for key, values in alignment.items()}
+        line = _timed_audio(audio[i * size:(i + 1) * size], part if last > first else None)
+        yield json.dumps(line, ensure_ascii=False).encode() + b"\n"
 
 
 @_http.post("/v1/text-to-speech/{voice_id}/with-timestamps")
@@ -1227,7 +1278,8 @@ async def text_to_speech_with_timestamps(
     Timings come from recognizing the take when a speech-recognition model is
     installed (``X-OmniVoice-Alignment: recognized``), else they are estimated
     from the speech span (``estimated``)."""
-    return await _speech_with_timestamps(voice_id, body, output_format)
+    audio, alignment, method, _ = await _speech_with_timestamps(voice_id, body, output_format)
+    return JSONResponse(_timed_audio(audio, alignment), headers={"X-OmniVoice-Alignment": method})
 
 
 @_http.post("/v1/text-to-speech/{voice_id}/stream/with-timestamps")
@@ -1236,14 +1288,10 @@ async def text_to_speech_stream_with_timestamps(
     body: TextToSpeechRequest,
     output_format: str = Query(default="mp3_44100_128"),
 ) -> StreamingResponse:
-    """The same result as one newline-delimited JSON chunk."""
-    full = await _speech_with_timestamps(voice_id, body, output_format)
-
-    async def lines():
-        yield full.body + b"\n"
-
-    return StreamingResponse(lines(), media_type="application/x-ndjson",
-                             headers={"X-OmniVoice-Alignment": full.headers["x-omnivoice-alignment"]})
+    """The same result as newline-delimited JSON, a piece of it per line."""
+    audio, alignment, method, seconds = await _speech_with_timestamps(voice_id, body, output_format)
+    return StreamingResponse(_timed_lines(audio, alignment, seconds), media_type="application/x-ndjson",
+                             headers={"X-OmniVoice-Alignment": method})
 
 
 # ── Voice cloning ───────────────────────────────────────────────────────────
@@ -1258,6 +1306,8 @@ def _label_language(labels: Optional[str]) -> str:
         parsed = json.loads(labels)
     except ValueError:
         raise _error(422, "invalid_labels", "labels must be a JSON object.")
+    if parsed is None:  # what the Python library sends when no labels are given
+        return "Auto"
     if not isinstance(parsed, dict):
         raise _error(422, "invalid_labels", "labels must be a JSON object.")
     language = parsed.get("language")
@@ -1503,6 +1553,8 @@ def delete_history_item(history_item_id: str) -> dict:
 #: Speak without waiting for a sentence end once this much text is buffered
 #: (the last value of ElevenLabs' default chunk_length_schedule).
 _WS_MAX_BUFFER = 290
+#: Shortest pause between messages a client can ask to be cut off after.
+_WS_MIN_IDLE_S = 5.0
 # Sentence ends, including the full-width ones CJK text uses (\u3002 \uff01 \uff1f \uff1b).
 _SENTENCE_END = re.compile(
     # A Latin sentence end needs following whitespace (``3.5`` is not one); a
@@ -1611,7 +1663,7 @@ async def text_to_speech_stream_input(
         await websocket.send_json({"message": _message(exc.detail), "error": "invalid_output_format", "code": 1008})
         await websocket.close(code=1008)
         return
-    timeout = min(max(inactivity_timeout, 5.0), 180.0)
+    timeout = min(max(inactivity_timeout, _WS_MIN_IDLE_S), 180.0)
     settings: Optional[VoiceSettings] = None
     buffer = ""
     try:
@@ -1650,6 +1702,209 @@ async def text_to_speech_stream_input(
                 return
     except WebSocketDisconnect:
         return
+
+
+
+#: ElevenLabs allows five open contexts per connection; closed ones that still
+#: have text to speak count here too.
+_WS_MAX_CONTEXTS = 16
+_WS_MAX_PENDING_CHARS = 100_000
+#: Speakers whose client left, kept until their current sentence is done.
+_leaving_speakers: set = set()
+_ENDS_A_SENTENCE = re.compile(r"[.!?\u2026\u3002\uff01\uff1f][\"'\u201d\u2019\u300d\u300f)\]]*\s*$")
+
+
+class _SpeechContext:
+    """One reply on a multi-context connection."""
+
+    def __init__(self) -> None:
+        self.settings: Optional[VoiceSettings] = None
+        self.buffer = ""
+        self.ready: list[str] = []
+        self.closing = False
+        self.served = 0
+
+
+def _speaker_left(speaker) -> None:
+    _leaving_speakers.discard(speaker)
+    if not speaker.cancelled():
+        speaker.exception()  # seen: the client left
+
+
+def _next_context(contexts: dict[str, _SpeechContext]) -> Optional[str]:
+    """Whose turn it is: a finished reply first (only its end is left to
+    report), then the one that has waited longest, so a new reply is not held
+    up by the rest of one the listener interrupted."""
+    for cid, context in contexts.items():
+        if context.closing and not context.ready:
+            return cid
+    waiting = [cid for cid, context in contexts.items() if context.ready]
+    return min(waiting, key=lambda cid: contexts[cid].served, default=None)
+
+
+@router.websocket(ELEVENLABS_PREFIX + "/v1/text-to-speech/{voice_id}/multi-stream-input")
+async def text_to_speech_multi_stream_input(
+    websocket: WebSocket,
+    voice_id: str,
+    model_id: Optional[str] = None,
+    output_format: str = "mp3_44100_128",
+    language_code: Optional[str] = None,
+    inactivity_timeout: float = 20.0,
+    auto_mode: bool = False,
+) -> None:
+    """ElevenLabs' multi-context socket, which voice agents keep open for a
+    whole conversation. Each reply is a context: ``{"text": ..., "context_id":
+    ...}`` adds text, ``"flush": true`` speaks what is buffered,
+    ``"close_context": true`` ends the reply after its text is spoken, and
+    ``"close_socket": true`` ends them all. Empty text only keeps the
+    connection open. Every answer names its ``contextId``; ``isFinal`` ends a
+    reply. With ``auto_mode`` a sentence is spoken as soon as it is complete."""
+    import asyncio
+
+    from fastapi import WebSocketDisconnect
+
+    from api.dependencies import require_ws_access
+
+    if not await require_ws_access(websocket):
+        return
+    await websocket.accept()
+    try:
+        output_spec(output_format)
+    except HTTPException as exc:
+        await websocket.send_json({"message": _message(exc.detail), "error": "invalid_output_format", "code": 1008})
+        await websocket.close(code=1008)
+        return
+    timeout = min(max(inactivity_timeout, _WS_MIN_IDLE_S), 180.0)
+    contexts: dict[str, _SpeechContext] = {}
+    wake = asyncio.Event()
+    ending = gone = speaking = False
+
+    async def speak() -> None:
+        nonlocal speaking
+        turn = 0
+        while not gone:
+            cid = _next_context(contexts)
+            if cid is None:
+                if ending and not contexts:
+                    return
+                wake.clear()
+                await wake.wait()
+                continue
+            context = contexts[cid]
+            if not context.ready:
+                del contexts[cid]
+                await websocket.send_json({"isFinal": True, "contextId": cid})
+                continue
+            turn += 1
+            context.served = turn
+            speaking = True
+            try:
+                frame = await _ws_segment(voice_id, context.ready.pop(0), context.settings,
+                                          model_id, language_code, output_format)
+            except HTTPException as exc:
+                # Ends this reply only; the final message frees a waiting client.
+                frame = {"message": _message(exc.detail), "error": _status_slug(exc), "code": 1011}
+            except Exception:  # noqa: BLE001 - one reply fails, the conversation goes on
+                logger.exception("Live speech failed")
+                frame = {"message": "Speech could not be generated.", "error": "internal_error", "code": 1011}
+            finally:
+                speaking = False
+            if gone:
+                return
+            if "error" in frame:
+                context.ready, context.buffer, context.closing = [], "", True
+            await websocket.send_json({**frame, "contextId": cid})
+
+    def close(context: _SpeechContext) -> None:
+        ready, context.buffer = take_ready_text(context.buffer, flush=True)
+        context.ready += ready
+        context.closing = True
+
+    async def refuse(cid: str, error: str, message: str) -> None:
+        """Refuse one whole message, any close included; accepted replies go on."""
+        known = cid in contexts  # now: an accepted reply can finish while this is sent
+        await websocket.send_json({"message": message, "error": error, "code": 1008, "contextId": cid})
+        if not known:  # a reply that never started is over
+            await websocket.send_json({"isFinal": True, "contextId": cid})
+
+    speaker = asyncio.create_task(speak())
+    receiving = asyncio.ensure_future(websocket.receive_json())
+    try:
+        while not ending:
+            # Kept across idle checks: cancelling it could lose a message that
+            # arrives at that moment.
+            await asyncio.wait({receiving}, timeout=timeout)
+            if not receiving.done():
+                if speaking or any(context.ready or context.closing for context in contexts.values()):
+                    continue
+                if contexts:  # the client forgot them: say what is left
+                    for context in contexts.values():
+                        close(context)
+                    wake.set()
+                    continue
+                await websocket.close()
+                return
+            message = receiving.result()
+            if speaker.done():
+                return
+            receiving = asyncio.ensure_future(websocket.receive_json())
+            if not isinstance(message, dict):
+                continue
+            cid = str(message.get("context_id") or message.get("contextId") or "default")
+            text = message.get("text") if isinstance(message.get("text"), str) else ""
+            context = contexts.get(cid)
+            waiting = sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values())
+            if text and waiting + len(text) > _WS_MAX_PENDING_CHARS:
+                await refuse(cid, "text_too_long", "Too much text is waiting to be spoken.")
+                continue
+            if context is None and text:
+                if len(contexts) >= _WS_MAX_CONTEXTS:
+                    await refuse(cid, "max_active_contexts_exceeded",
+                                 "Too many replies are open on this connection.")
+                    continue
+                context = contexts[cid] = _SpeechContext()
+            if context is not None and context.closing and text.strip():
+                await refuse(cid, "context_closing", "This reply is closing. Send the text in a new reply.")
+                continue
+            ending = bool(message.get("close_socket"))
+            if context is not None and not context.closing:
+                if isinstance(message.get("voice_settings"), dict):
+                    try:
+                        context.settings = VoiceSettings(**message["voice_settings"])
+                    except ValueError:
+                        context.settings = None
+                context.buffer += text
+                flush = bool(message.get("flush")) or (
+                    auto_mode and _ENDS_A_SENTENCE.search(context.buffer) is not None)
+                ready, context.buffer = take_ready_text(context.buffer, flush=flush)
+                context.ready += ready
+                if message.get("close_context"):
+                    close(context)
+            if ending:
+                for context in contexts.values():
+                    if not context.closing:
+                        close(context)
+            wake.set()
+        while not speaker.done():  # say what is left, unless the client leaves
+            await asyncio.wait({speaker, receiving}, return_when=asyncio.FIRST_COMPLETED)
+            if receiving.done():
+                if isinstance(receiving.exception(), (WebSocketDisconnect, RuntimeError)):
+                    return
+                receiving = asyncio.ensure_future(websocket.receive_json())
+        await speaker
+        await websocket.close()
+    except (WebSocketDisconnect, RuntimeError):
+        return  # the client left
+    finally:
+        # A client that gave up on a slow sentence is about to connect again.
+        # Cancelling it here would stop the engine's process, and the next
+        # sentence would wait for the engine to load.
+        receiving.add_done_callback(_speaker_left)
+        receiving.cancel()
+        gone = True
+        wake.set()
+        _leaving_speakers.add(speaker)
+        speaker.add_done_callback(_speaker_left)
 
 
 router.include_router(_http)

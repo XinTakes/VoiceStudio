@@ -39,24 +39,45 @@ export function dubErrorRevision(session: DubSession, id: string, code: string) 
   return segment ? dubGenerationKey({ ...session, segments: [segment] }, session.target, code) : '';
 }
 
+/**
+ * Reads the keys of many lines of one session, looking each line up by id.
+ *
+ * ``dubErrorRevision`` searches the whole list for its one line, so asking for
+ * several reads the list once each. A failure that names even one line makes
+ * the issue list ask for every line it draws, on every edit (#5033).
+ */
+export function dubErrorRevisionReader(session: DubSession, code: string) {
+  const byId = new Map<string, DubSession['segments'][number]>();
+  for (const row of session.segments) if (!byId.has(row.id)) byId.set(row.id, row);
+  return (id: string) => {
+    const segment = byId.get(id);
+    return segment
+      ? dubGenerationKey({ ...session, segments: [segment] }, session.target, code)
+      : '';
+  };
+}
+
 export function dubSegmentIssues(session: DubSession) {
   const short = new Map(dubCueIssues(session).map((issue) => [issue.segment.id, issue]));
   const failure = session.lastGenerationError;
+  const revisionOf = failure ? dubErrorRevisionReader(session, failure.language) : undefined;
   return session.segments
     .flatMap((segment, index) => {
       const cue = short.get(segment.id);
       const failed =
         failure?.segment_id === segment.id &&
         failure.language === session.target &&
-        failure.revision === dubErrorRevision(session, segment.id, failure.language);
-      const noClip =
-        failure?.code === 'dub_source_slice_missing' &&
+        failure.revision === revisionOf?.(segment.id);
+      const listed =
+        failure?.lines !== undefined &&
         failure.language === session.target &&
-        failure.lines?.[segment.id] === dubErrorRevision(session, segment.id, failure.language);
+        failure.lines?.[segment.id] === revisionOf?.(segment.id);
       const kind = cue
         ? 'short'
-        : noClip
-          ? 'source_slice'
+        : listed
+          ? failure.code === 'dub_voice_missing'
+            ? 'voice_missing'
+            : 'source_slice'
           : failed
           ? failure.code === 'dub_speech_missing'
             ? 'missing'
@@ -74,7 +95,7 @@ export function dubSegmentIssues(session: DubSession) {
           segment,
           index,
           kind,
-          severity: cue || noClip || failed ? ('error' as const) : ('warning' as const),
+          severity: cue || listed || failed ? ('error' as const) : ('warning' as const),
           direction: cue?.direction,
         },
       ];

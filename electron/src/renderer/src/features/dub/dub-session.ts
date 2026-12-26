@@ -4,7 +4,7 @@ import {
   narrationSourceKey,
   type DubNarration,
 } from './dub-narration';
-import { dubErrorRevision } from './dub-issue-state';
+import { dubErrorRevisionReader } from './dub-issue-state';
 import {
   dubGenerationRequest,
   dubGenerationKey,
@@ -84,6 +84,7 @@ import {
 } from '@shared/utils/segmentParts';
 import { commitMoveResize } from '@shared/utils/timeline';
 import type { PasteTranslationRow } from '@shared/utils/pasteTranslations';
+import { setDubNewProjectOpen } from './dub-new-project';
 import { getDubTranslationError } from './transcript-issues';
 import { TRANSLATION_TARGETS, translationTargetCode } from '@/lib/translation-targets';
 import type {
@@ -2587,28 +2588,24 @@ async function watchGeneration(
     if (event.type !== 'error') return;
     const id = typeof event.segment_id === 'string' ? event.segment_id : undefined;
     const code = typeof event.error_code === 'string' ? event.error_code : 'dub_generation_failed';
-    const missingClips =
-      code === 'dub_source_slice_missing' && Array.isArray(event.issues)
+    const affectedLines =
+      (code === 'dub_source_slice_missing' || code === 'dub_voice_missing') &&
+      Array.isArray(event.issues)
         ? (event.issues as Array<{ segment_id?: unknown }>).map((issue) => String(issue.segment_id))
         : undefined;
+    // One index for the list: a failure can name every line of the dub (#5033).
+    const revisionOf = dubErrorRevisionReader(errorSnapshot, errorLanguage);
     patch({
       lastGenerationError: {
-        ...(missingClips
-          ? {
-              lines: Object.fromEntries(
-                missingClips.map((line) => [
-                  line,
-                  dubErrorRevision(errorSnapshot, line, errorLanguage),
-                ]),
-              ),
-            }
+        ...(affectedLines
+          ? { lines: Object.fromEntries(affectedLines.map((line) => [line, revisionOf(line)])) }
           : {}),
         segment_id: id,
         code,
         // The same actionable text a failed task shows: known codes, then the event's own words.
         reason: publicFailureFromEvent(event, 'Generation failed').reason,
         language: errorLanguage,
-        revision: id ? dubErrorRevision(errorSnapshot, id, errorLanguage) : '',
+        revision: id ? revisionOf(id) : '',
       },
     });
   };
@@ -3555,6 +3552,7 @@ export function openDubProject(project: DubProject): boolean {
     ...projectSession(project, initial),
     playbackDraftId: ++latestPlaybackDraftId,
   }));
+  setDubNewProjectOpen(false); // an unanswered question was about the previous dub
   clearDubInputFiles();
   persist();
   return true;

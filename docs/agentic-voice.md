@@ -59,7 +59,7 @@ service root: `http://localhost:3900/.well-known/voicestudio-speech`.
 
 | OpenAI route | VoiceStudio support |
 |---|---|
-| `POST /v1/audio/speech` | TTS. `model` = an installed engine id, or an OpenAI model id (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` and its dated snapshots) for the active engine. `voice` = a voice-profile id (your clone), a voice-profile name (case-insensitive; an id always wins, and a name shared by several profiles returns 409 `ambiguous_voice` listing their ids — rename one, or pass an id), an engine preset, or an OpenAI voice name in any case (`alloy`, `ash`, `coral`, … — the engine's default voice). `instructions` becomes the engine's style instruction; OmniVoice keeps only its voice-design tags (such as `female, whisper`) and ignores other prose, and VoiceStudio's own `instruct` wins when both are sent. `speed`, and `stream_format` `audio` (chunked bytes) or `sse` (`speech.audio.delta` events). |
+| `POST /v1/audio/speech` | TTS. `model` = an installed engine id, or an OpenAI model id (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts` and its dated snapshots) for the active engine. `voice` = a voice-profile id (your clone), a voice-profile name (case-insensitive; an id always wins, and a name shared by several profiles returns 409 `ambiguous_voice` listing their ids — rename one, or pass an id), an engine preset, or an OpenAI voice name in any case (`alloy`, `ash`, `coral`, … — the engine's default voice); any other name returns 400 `voice_not_found` instead of another voice, except with a custom MLX model, which receives the name as sent. `instructions` becomes the engine's style instruction; OmniVoice keeps only its voice-design tags (such as `female, whisper`) and ignores other prose, and VoiceStudio's own `instruct` wins when both are sent. `speed`, and `stream_format` `audio` (chunked bytes) or `sse` (`speech.audio.delta` events). |
 | `POST /v1/audio/transcriptions` | STT with the active speech-recognition engine, or directly on the CPU capture/dictation recognizer. OpenAI model ids (`whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`) use the active engine. `capture-asr` uses the fast capture/dictation path (`POST /transcribe?mode=fast`), while `sherpa-onnx-asr`, `parakeet` (Parakeet TDT v3), and built-in dictation model ids (such as `sherpa-parakeet-tdt-v3` or `asr-parakeet-v3`) run directly on the CPU dictation recognizer without switching the active engine or falling back to a GPU engine (409 `asr_model_missing` if weights are not installed, 400 `model_not_available` if the runtime is unavailable). Any other VoiceStudio engine id must name the active engine (400 `model_not_active` otherwise); a file with no audio stream returns 400 `no_audio_track`. `language`, `prompt` and `temperature` reach engines that support them (the Whisper family). `response_format` `json`, `text`, `verbose_json` (OpenAI segments, plus `words` with `timestamp_granularities[]=word`), `srt`, `vtt`. `stream=true` is not supported — use the WebSocket below. |
 | `POST /v1/audio/translations` | Speech → English text. Needs a Whisper-family engine (faster-whisper, WhisperX, MLX Whisper, PyTorch Whisper) running a multilingual checkpoint such as `large-v3`. Turbo, Distil-Whisper and English-only (`.en`) checkpoints are transcription-only, and like other engines they return a clear 400 instead of untranslated text. |
 | `WS /v1/audio/transcriptions/stream` | Live partial/final STT from PCM or WebM. |
@@ -83,29 +83,36 @@ generated; `wav`, `flac` and `pcm` need no encoder.
 
 Errors on these routes use OpenAI's shape — `{"error": {"message", "type",
 "param", "code"}}` — so the SDK raises a typed exception with a readable
-message. Invalid requests are `400`, as with OpenAI. The body also keeps the
+message. Invalid requests are `400`, as with OpenAI. That includes empty text (`empty_input`) and a
+file that holds no readable audio (`invalid_media_file`, `no_audio_track`). The body also keeps the
 `detail` field existing VoiceStudio clients read.
 
 Contract tests pin this surface in CI: `tests/test_agentic_provider_contract.py`
-(the pipecat/LiveKit request shape) and `tests/test_openai_sdk_contract.py`
+(the pipecat and LiveKit request shapes) and `tests/test_openai_sdk_contract.py`
 (drives every route through the official `openai` SDK).
 
 ## pipecat (recommended)
 
 [pipecat](https://github.com/pipecat-ai/pipecat) (BSD-2) runs as a Python
-library inside your own process — no extra server. Point its OpenAI TTS/STT
-services at VoiceStudio:
+library inside your own process — no extra server. For speech, use its
+ElevenLabs service with VoiceStudio's [ElevenLabs-compatible API](elevenlabs-api.md);
+for transcription, its OpenAI service:
 
 ```python
-from pipecat.services.openai.tts import OpenAITTSService
+import aiohttp
+from pipecat.services.elevenlabs.tts import ElevenLabsHttpTTSService
 from pipecat.services.openai.stt import OpenAISTTService
 
-tts = OpenAITTSService(
-    base_url="http://localhost:3900/v1",
+session = aiohttp.ClientSession()  # create it inside your async main(), and close it at the end
+
+tts = ElevenLabsHttpTTSService(
+    base_url="http://localhost:3900/elevenlabs",
     api_key="not-needed-locally",        # any string; VoiceStudio ignores it unless OMNIVOICE_API_KEY is set
-    voice="<your-voice-profile-id>",     # or its name; see GET /v1/audio/voices, or "default"
-    model="omnivoice",                   # or any installed engine id
-    sample_rate=24000,                   # matches VoiceStudio's default output
+    aiohttp_session=session,
+    sample_rate=24000,
+    settings=ElevenLabsHttpTTSService.Settings(
+        voice="<your-voice-profile-id>",  # see GET /v1/audio/voices, or "default"
+    ),
 )
 
 stt = OpenAISTTService(
@@ -114,8 +121,12 @@ stt = OpenAISTTService(
 )
 ```
 
+Speech uses VoiceStudio's active voice engine. Do not use pipecat's
+`OpenAITTSService` for speech: it accepts only OpenAI's own voice names, so your
+cloned voices stay silent, and pipecat plans to remove it after 6 January 2027.
+
 Drop those into any pipecat pipeline (VAD, turn-taking, and LLM stay local
-too). A minimal runnable example is in
+too). A minimal example is in
 [`examples/agentic/pipecat_minimal.py`](../examples/agentic/pipecat_minimal.py).
 
 ## LiveKit Agents
@@ -127,12 +138,65 @@ LiveKit media server alongside, but its OpenAI plugin takes the same
 ```python
 from livekit.plugins import openai
 
-tts = openai.TTS(base_url="http://localhost:3900/v1", api_key="x", voice="<profile-id>")
+tts = openai.TTS(
+    base_url="http://localhost:3900/v1", api_key="x", voice="<profile-id>",
+    response_format="pcm",  # sound starts after the first sentence
+)
 stt = openai.STT(base_url="http://localhost:3900/v1", api_key="x")
 ```
 
+LiveKit gives up when nothing arrives for 30 seconds. With its default `mp3`, a
+long reply is sent only once all of it is spoken, which can take longer on a slow
+computer; with `pcm` each sentence is sent as soon as it is ready.
+
 Choose LiveKit over pipecat only when you need its WebRTC/SIP scale; for a
 single local agent, pipecat is lighter.
+
+## Speak while the reply is still being written
+
+The setups above wait for whole sentences or replies. Pipecat's and LiveKit's
+ElevenLabs services can also keep one live connection open to VoiceStudio's
+[ElevenLabs-compatible API](elevenlabs-api.md) and send text as the language model
+writes it. Each sentence is spoken as soon as it is complete, and a new reply does
+not wait for the rest of one the listener interrupted.
+
+pipecat:
+
+```python
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
+
+tts = ElevenLabsTTSService(
+    url="ws://localhost:3900/elevenlabs",
+    api_key="not-needed-locally",
+    sample_rate=24000,
+    stop_frame_timeout_s=30,  # pipecat waits 3 seconds for the first sound by default
+    settings=ElevenLabsTTSService.Settings(voice="<your-voice-profile-id>"),
+)
+```
+
+LiveKit (`livekit-plugins-elevenlabs`):
+
+```python
+from livekit.plugins import elevenlabs
+
+tts = elevenlabs.TTS(
+    base_url="http://localhost:3900/elevenlabs/v1", api_key="x", voice_id="<profile-id>",
+)
+```
+
+LiveKit waits 10 seconds for the first sound, then starts over. Give a computer
+that needs longer more time when you create the session, or choose a faster voice
+engine:
+
+```python
+from livekit.agents import AgentSession, APIConnectOptions
+from livekit.agents.voice.agent_session import SessionConnectOptions
+
+session = AgentSession(
+    tts=tts,  # plus your speech recognition, language model and voice detection
+    conn_options=SessionConnectOptions(tts_conn_options=APIConnectOptions(timeout=60)),
+)
+```
 
 ## OpenAI Agents SDK
 

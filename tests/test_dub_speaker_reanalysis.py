@@ -195,13 +195,15 @@ def test_source_references_use_original_words_and_skip_mixed_speaker_cues(reanal
     client,job,_,_,_,_ = reanalysis
     job['segments'][0].update(end=1,text='Edited translated words',text_original='Original words')
     job['segments'][1].update(text='Translated second',text_original='Original second')
-    captured = []
+    captured = []; boundaries = []
     def extract(path,segments,directory,**kwargs):
         captured.extend(segments)
+        boundaries.extend(kwargs['all_cues'])
         return {}
     monkeypatch.setattr('services.speaker_clone.extract_speaker_clones',extract)
     result = events(client.get('/dub/transcribe-stream/job?reanalyze_speakers=true'))
     assert [row['id'] for row in captured] == ['b']
+    assert [row['id'] for row in boundaries] == ['a','b']  # still where a clip must stop
     assert captured[0]['text'] == 'Original second'
     assert job['segments'][0]['text'] == 'Edited translated words'
     assert job['segments'][0]['start'] == 0 and job['segments'][0]['end'] == 1

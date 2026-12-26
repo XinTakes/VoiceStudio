@@ -1798,7 +1798,8 @@ async def _reanalyze_speakers(
             if not has_speech:
                 raise RuntimeError("No speakers detected on the existing cues")
             speakers = extract_speaker_clones(audio,source_cues,reference_run,
-                labels_source="audiocpp-sortformer" if native else "pyannote",strict=True)
+                labels_source="audiocpp-sortformer" if native else "pyannote",strict=True,
+                all_cues=segments)
             segment_refs = copy.deepcopy(snapshot.get("segment_clones") or {})
             preserved_bindings = {}
             # Old automatic per-cue clips spanning multiple new speakers cannot

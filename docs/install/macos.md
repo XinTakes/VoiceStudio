@@ -151,6 +151,19 @@ codesign --verify --deep --strict "/Applications/VoiceStudio.app"
 
 The verify command prints nothing when the signature is valid.
 
+**"Invalid signature" or "internal error in Code Signing subsystem" from a
+check.** Checking a certificate needs macOS's security services. Some coding
+assistants, security tools and locked-down terminals run commands without them,
+and then every app fails, including Apple's. Run the check in the normal
+Terminal app, with one of Apple's apps to compare:
+
+```bash
+codesign --verify --deep --strict /System/Applications/Calculator.app && echo Calculator OK
+codesign --verify --deep --strict "/Applications/VoiceStudio.app" && echo VoiceStudio OK
+```
+
+If Calculator fails too, the result says nothing about VoiceStudio.
+
 **Fix for "developer cannot be verified" (no Terminal).** In Finder,
 **right-click** (or Control-click) **VoiceStudio.app** → **Open** → click
 **Open** again in the dialog. On macOS 15 Sequoia, double-click once, then go to

@@ -4252,11 +4252,13 @@ def _load_warm_transcription_backend(*, require_installed: bool) -> ASRBackend:
     if (cached is not None and require_installed and selected.id in _OPTIONAL_LOCAL_ASR
             and not getattr(cached, "_installed_only", False)):
         cached = None
-    if cached is not None and require_installed and _local_only.get():
+    if cached is not None and require_installed:
+        # Also when it is already loaded: an online recognizer can be, and the
+        # caller asked for an installed one.
         missing = asr_model_missing_error(backend_id=selected.id, require_installed=True)
         if missing is not None:
             raise ASRModelMissingError(missing)
-        if not getattr(cached, "_local_only_load", False):
+        if _local_only.get() and not getattr(cached, "_local_only_load", False):
             cached = None
     if cached is not None:
         ensure_backend_licence(cached)  # per use: a revoked acceptance applies now

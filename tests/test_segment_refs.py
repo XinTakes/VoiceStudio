@@ -81,3 +81,123 @@ def test_floor_boundary(tmp_path, vocals):
     ]
     out = extract_segment_refs(vocals, segs, str(tmp_path), seg_ids=["at", "under"])
     assert "at" in out and "under" not in out
+
+
+# ── A cue that ends before its last word does ───────────────────────────────
+
+
+def _voiced(tmp_path, *spans, total=20.0):
+    """Digital silence with a tone over each (start, end) span, in seconds."""
+    audio = np.zeros(int(total * SR), dtype=np.float32)
+    for start, end in spans:
+        t = np.arange(int(start * SR), int(end * SR))
+        audio[t] = 0.3 * np.sin(2 * np.pi * 220 * t / SR)
+    path = tmp_path / "voiced.wav"
+    sf.write(str(path), audio, SR)
+    return str(path)
+
+
+def _one_ref(tmp_path, vocals, segs):
+    return extract_segment_refs(vocals, segs, str(tmp_path / "refs"))["seg_0"]
+
+
+def test_early_cue_end_keeps_the_whole_last_word(tmp_path):
+    # The transcript names the whole word, so half its audio must not be cut:
+    # engines speak the missing half at the start of the dubbed line.
+    vocals = _voiced(tmp_path, (0.0, 4.35), (6.0, 9.0))
+    ref = _one_ref(tmp_path, vocals, [
+        {"start": 0.0, "end": 4.0, "text": "sixty seconds"},
+        {"start": 6.0, "end": 9.0, "text": "next"},
+    ])
+    assert ref["duration"] == pytest.approx(4.35, abs=0.03)
+    assert sf.info(ref["ref_audio"]).duration == pytest.approx(ref["duration"], abs=0.001)
+    # The recorded cue times identify the source line; they do not move.
+    assert (ref["source_start"], ref["source_end"]) == (0.0, 4.0)
+
+
+def test_clean_cue_end_is_not_extended(tmp_path):
+    vocals = _voiced(tmp_path, (0.0, 4.0), (4.3, 8.0))
+    ref = _one_ref(tmp_path, vocals, [{"start": 0.0, "end": 4.0, "text": "a"}])
+    assert ref["duration"] == pytest.approx(4.0, abs=0.001)
+
+
+def test_unbroken_speech_keeps_the_cue_end(tmp_path):
+    # No pause to stop at: a longer cut would only end inside another word.
+    vocals = _voiced(tmp_path, (0.0, 10.0))
+    ref = _one_ref(tmp_path, vocals, [{"start": 0.0, "end": 4.0, "text": "a"}])
+    assert ref["duration"] == pytest.approx(4.0, abs=0.001)
+
+
+@pytest.mark.parametrize("speaker, next_start", [("A", 4.2), ("B", 4.5)])
+def test_extension_never_reaches_the_next_line(tmp_path, speaker, next_start):
+    # Same speaker: stop at the next line. Another speaker: stay a guard away.
+    vocals = _voiced(tmp_path, (0.0, 4.35), (4.6, 9.0))
+    ref = _one_ref(tmp_path, vocals, [
+        {"start": 0.0, "end": 4.0, "text": "a", "speaker_id": "A"},
+        {"start": next_start, "end": 9.0, "text": "b", "speaker_id": speaker},
+    ])
+    assert ref["duration"] == pytest.approx(4.0, abs=0.001)
+
+
+def test_extension_respects_the_reference_limit(tmp_path):
+    # An over-limit reference is refused for the speaker's other lines.
+    limit = speaker_clone.MAX_REF_DURATION_S
+    vocals = _voiced(tmp_path, (0.0, limit + 0.3))
+    ref = _one_ref(tmp_path, vocals, [{"start": 0.0, "end": limit - 0.1, "text": "a"}])
+    assert ref["duration"] <= limit
+
+
+def test_pooled_speaker_clone_keeps_whole_last_words(tmp_path):
+    vocals = _voiced(tmp_path, (0.0, 4.3), (6.0, 10.35))
+    clones = speaker_clone.extract_speaker_clones(vocals, [
+        {"start": 0.0, "end": 4.0, "text": "one", "speaker_id": "A"},
+        {"start": 6.0, "end": 10.0, "text": "two", "speaker_id": "A"},
+    ], str(tmp_path / "refs"))
+    # 4.30 s + 20 ms pad + 4.35 s
+    assert clones["A"]["duration"] == pytest.approx(8.67, abs=0.05)
+
+
+def test_a_longer_clip_is_still_the_lines_own_clip(tmp_path):
+    """Otherwise the line's window is cut again, without its last word."""
+    from api.routers.dub_generate import _source_slice_for_window
+
+    row = {"id": "0", "start": 0.0, "end": 4.0, "text": "sixty seconds"}
+    vocals = _voiced(tmp_path, (0.0, 4.35), (6.0, 9.0))
+    refs = extract_segment_refs(vocals, [row], str(tmp_path / "refs"), seg_ids=["0"])
+    job = {"segments": [row], "segment_clones": refs, "vocals_path": vocals}
+    ref = _source_slice_for_window(job, "0", 0.0, 4.0, str(tmp_path))
+    assert ref["ref_audio"] == refs["0"]["ref_audio"]
+
+
+def test_a_line_left_out_of_the_voice_still_stops_the_clip(tmp_path):
+    vocals = _voiced(tmp_path, (0.0, 6.4), (7.0, 9.0))
+    kept = {"start": 0.0, "end": 6.0, "text": "a", "speaker_id": "A"}
+    mixed = {"start": 6.1, "end": 9.0, "text": "b", "speaker_id": "A"}
+    clones = speaker_clone.extract_speaker_clones(
+        vocals, [kept], str(tmp_path / "refs"), all_cues=[kept, mixed])
+    assert clones["A"]["duration"] == pytest.approx(6.0, abs=0.001)
+
+
+def test_longer_slices_never_pass_the_limit_by_a_sample():
+    sr = 44_100
+    audio = np.zeros(20 * sr, dtype=np.float32)
+    lines = [(0.01, 7.37, 7.39), (8.37, 15.57, 15.97)]
+    for start, _, spoken in lines:
+        t = np.arange(int(start * sr), int(spoken * sr))
+        audio[t] = 0.3 * np.sin(2 * np.pi * 220 * t / sr)
+    picked = [(i, {"start": a, "end": b, "text": "x"}) for i, (a, b, _) in enumerate(lines)]
+    out = speaker_clone._concat_slices(audio, sr, picked, [seg for _, seg in picked])
+    assert out.size <= speaker_clone.MAX_REF_DURATION_S * sr
+
+
+@pytest.mark.parametrize("lines, kept", [
+    ([(0.0, 7.5), (8.0, 15.49)], 1),  # 14.99 s of speech, 15.01 s with the gap
+    ([(0.0, 7.5), (8.0, 15.47)], 2),
+])
+def test_the_gap_between_slices_counts_toward_the_limit(tmp_path, monkeypatch, lines, kept):
+    monkeypatch.setattr(speaker_clone, "IDEAL_REF_DURATION_S", 14.0)
+    vocals = _voiced(tmp_path, *lines)
+    segs = [{"start": a, "end": b, "text": "x", "speaker_id": "A"} for a, b in lines]
+    clone = speaker_clone.extract_speaker_clones(vocals, segs, str(tmp_path / "refs"))["A"]
+    assert clone["source_count"] == kept
+    assert clone["duration"] <= speaker_clone.MAX_REF_DURATION_S

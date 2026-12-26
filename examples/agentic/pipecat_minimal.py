@@ -1,11 +1,13 @@
 """Minimal pipecat agent that speaks and listens through local VoiceStudio.
 
-VoiceStudio defaults to a local OpenAI-compatible TTS/STT provider. For remote
-use, point it only at a protected tailnet URL. See docs/agentic-voice.md.
+Speech goes through VoiceStudio's ElevenLabs-compatible API, which accepts your
+own voices (pipecat's OpenAI speech service accepts only OpenAI's voice names),
+and transcription through its OpenAI-compatible API. For remote use, point it
+only at a protected tailnet URL. See docs/agentic-voice.md.
 
 Run VoiceStudio first (default http://localhost:3900), then:
 
-    uv pip install "pipecat-ai[openai,silero]"
+    uv pip install "pipecat-ai[openai,elevenlabs,silero]"
     python examples/agentic/pipecat_minimal.py
 
 This is a deliberately tiny skeleton: it wires the VoiceStudio TTS/STT services
@@ -16,9 +18,10 @@ does not run a phone call or a server — that is the "agentic v1" scope
 
 from __future__ import annotations
 
+import asyncio
 import os
 
-OMNIVOICE_BASE_URL = os.environ.get("OMNIVOICE_API_URL", "http://localhost:3900") + "/v1"
+OMNIVOICE_URL = os.environ.get("OMNIVOICE_API_URL", "http://localhost:3900").rstrip("/")
 # VoiceStudio ignores the key for local use; if you set OMNIVOICE_API_KEY on a
 # remote backend, pass that same value here.
 OMNIVOICE_API_KEY = os.environ.get("OMNIVOICE_API_KEY", "not-needed-locally")
@@ -26,36 +29,41 @@ OMNIVOICE_API_KEY = os.environ.get("OMNIVOICE_API_KEY", "not-needed-locally")
 OMNIVOICE_VOICE = os.environ.get("OMNIVOICE_VOICE", "default")
 
 
-def build_services():
+def build_services(session):
     """Return (stt, tts) backed by local VoiceStudio.
+
+    ``session`` is your ``aiohttp.ClientSession``.
 
     Imported lazily so this file is importable (and lint-clean) without
     pipecat installed — the smoke test in CI checks the wiring shape, not a
     live pipeline.
     """
+    from pipecat.services.elevenlabs.tts import ElevenLabsHttpTTSService
     from pipecat.services.openai.stt import OpenAISTTService
-    from pipecat.services.openai.tts import OpenAITTSService
 
     stt = OpenAISTTService(
-        base_url=OMNIVOICE_BASE_URL,
+        base_url=OMNIVOICE_URL + "/v1",
         api_key=OMNIVOICE_API_KEY,
     )
-    tts = OpenAITTSService(
-        base_url=OMNIVOICE_BASE_URL,
+    tts = ElevenLabsHttpTTSService(
+        base_url=OMNIVOICE_URL + "/elevenlabs",
         api_key=OMNIVOICE_API_KEY,
-        voice=OMNIVOICE_VOICE,
-        model="omnivoice",
+        aiohttp_session=session,
         sample_rate=24000,  # OmniVoice's default output rate
+        settings=ElevenLabsHttpTTSService.Settings(voice=OMNIVOICE_VOICE),
     )
     return stt, tts
 
 
-def main() -> None:
-    stt, tts = build_services()
-    print("VoiceStudio STT + TTS services constructed against", OMNIVOICE_BASE_URL)
-    print("Wire `stt` and `tts` into your pipecat Pipeline with a transport")
-    print("and an LLM service. See docs/agentic-voice.md.")
+async def main() -> None:
+    import aiohttp
+
+    async with aiohttp.ClientSession() as session:
+        stt, tts = build_services(session)
+        print("Services for", OMNIVOICE_URL, "ready:", stt, tts)
+        print("Wire `stt` and `tts` into your pipecat Pipeline with a transport")
+        print("and an LLM service. See docs/agentic-voice.md.")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

@@ -3,7 +3,7 @@
 Wave 2.5 (parity program / Action 15): OmniVoice acts as a TTS/STT provider
 for pipecat and LiveKit via the OpenAI-compatible API. Those runtimes call
 POST /v1/audio/speech with {model, input, voice, response_format, speed} and
-expect raw audio back; pipecat's OpenAITTSService defaults to PCM @ 24 kHz.
+expect raw audio back. pipecat speaks through the ElevenLabs-compatible API.
 This test pins that the endpoint accepts exactly that request shape and
 returns audio, so a change can't silently break the documented recipe
 (docs/agentic-voice.md). Mirrors tests/test_pyvideotrans_contract.py.
@@ -35,7 +35,7 @@ def _make_fake_engine(engine_id="fake-agent-engine"):
 
         @property
         def sample_rate(self) -> int:
-            return 24000  # pipecat's OpenAITTSService default
+            return 24000  # the rate agent runtimes ask for
 
         @property
         def supported_languages(self) -> list[str]:
@@ -59,8 +59,56 @@ def client():
     return TestClient(app, client=("127.0.0.1", 50000))
 
 
-def test_pipecat_speech_request_returns_pcm(client, monkeypatch):
-    """The exact body pipecat's OpenAITTSService sends → raw PCM bytes."""
+def test_the_pipecat_example_speaks_in_a_saved_voice(client, monkeypatch):
+    """Its services as pipecat builds them, then the speech request pipecat
+    sends. pipecat's OpenAI speech service refuses every voice but OpenAI's."""
+    import base64
+    import json
+    import runpy
+    import sys
+    import types
+    from pathlib import Path
+
+    built = {}
+
+    def service(module, name):
+        def build(**kw):
+            built[name] = kw
+            return name
+        build.Settings = dict
+        monkeypatch.setitem(sys.modules, module, types.SimpleNamespace(**{name: build}))
+
+    service("pipecat.services.openai.stt", "OpenAISTTService")
+    service("pipecat.services.elevenlabs.tts", "ElevenLabsHttpTTSService")
+    monkeypatch.setenv("OMNIVOICE_VOICE", "my-clone")
+    example = Path(__file__).parents[1] / "examples/agentic/pipecat_minimal.py"
+    runpy.run_path(str(example))["build_services"](None)
+    tts = built["ElevenLabsHttpTTSService"]
+    assert built["OpenAISTTService"]["base_url"].endswith("/v1")
+
+    fake = _make_fake_engine()
+    monkeypatch.setattr(fake, "PRESET_VOICES", ["my-clone"], raising=False)
+    monkeypatch.setitem(_tts_mod()._REGISTRY, "fake-agent-engine", fake)
+    monkeypatch.setenv("OMNIVOICE_TTS_BACKEND", "fake-agent-engine")
+    asr = importlib.import_module("services.asr_backend")
+    monkeypatch.setattr(asr, "asr_model_missing_error", lambda **_k: {"error": "asr_model_missing"})
+    path = tts["base_url"].split("3900", 1)[1]
+    res = client.post(
+        f"{path}/v1/text-to-speech/{tts['settings']['voice']}/stream/with-timestamps",
+        params={"output_format": "pcm_24000"},
+        headers={"xi-api-key": tts["api_key"]},
+        json={"text": "Hello from the agent.", "model_id": "eleven_flash_v2_5",
+              "previous_text": "Hi.", "voice_settings": {}},
+    )
+    assert res.status_code == 200, res.text
+    line = json.loads(res.text.splitlines()[0])
+    assert len(base64.b64decode(line["audio_base64"])) > 0
+    assert "".join(line["alignment"]["characters"]) == "Hello from the agent."
+    assert fake.calls[0][1].get("voice") == "my-clone"
+
+
+def test_agent_speech_request_returns_pcm(client, monkeypatch):
+    """A plain agent speech request → raw PCM bytes."""
     fake = _make_fake_engine()
     monkeypatch.setitem(_tts_mod()._REGISTRY, "fake-agent-engine", fake)
 
@@ -98,8 +146,9 @@ def test_voice_profile_id_resolves_for_agent_binding(client, monkeypatch, tmp_pa
     fake = _make_fake_engine("fake-agent-voice")
     monkeypatch.setitem(_tts_mod()._REGISTRY, "fake-agent-voice", fake)
 
-    # Unknown id falls through to the engine as a preset name (no DB row) —
-    # the contract is that a non-alias voice is forwarded, not rejected.
+    # One of the engine's own voices is forwarded; a name nobody knows is
+    # refused rather than spoken in another voice.
+    monkeypatch.setattr(fake, "PRESET_VOICES", ["some-profile-id"], raising=False)
     res = client.post("/v1/audio/speech", json={
         "model": "fake-agent-voice",
         "input": "In my voice.",
@@ -107,6 +156,10 @@ def test_voice_profile_id_resolves_for_agent_binding(client, monkeypatch, tmp_pa
     })
     assert res.status_code == 200, res.text
     assert fake.calls[0][1].get("voice") == "some-profile-id"
+    unknown = client.post("/v1/audio/speech", json={
+        "model": "fake-agent-voice", "input": "In my voice.", "voice": "nobody",
+    })
+    assert unknown.status_code == 400 and len(fake.calls) == 1
 
 
 def test_speed_passthrough(client, monkeypatch):

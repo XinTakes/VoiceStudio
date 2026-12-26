@@ -238,7 +238,7 @@ def test_audio_isolation_returns_the_vocal_stem(client, monkeypatch):
     monkeypatch.setattr(_el(), "isolation_weights_cached", lambda: False)
     res = client.post("/elevenlabs/v1/audio-isolation", params={"output_format": "pcm_16000"},
                       files={"audio": ("song.mp3", b"x", "audio/mpeg")})
-    assert res.status_code == 409  # never starts a model download
+    assert res.status_code == 400  # never starts a model download
     assert res.json()["detail"]["status"] == "audio_isolation_model_missing"
     assert "source" not in seen
     monkeypatch.setattr(_el(), "isolation_weights_cached", lambda: True)
@@ -252,7 +252,7 @@ def test_audio_isolation_returns_the_vocal_stem(client, monkeypatch):
     monkeypatch.setattr(vs, "separation_available", lambda: False)
     res = client.post("/elevenlabs/v1/audio-isolation", params={"output_format": "pcm_16000"},
                       files={"audio": ("song.mp3", b"x", "audio/mpeg")})
-    assert res.status_code == 409
+    assert res.status_code == 400
     assert res.json()["detail"]["status"] == "audio_isolation_unavailable"
 
 
@@ -363,7 +363,7 @@ def test_sound_generation_returns_the_saved_effect(client, monkeypatch, saved_ta
 
     err = client.post("/elevenlabs/v1/sound-generation", params={"output_format": "pcm_24000"},
                       json={"text": "missing", "duration_seconds": 2})
-    assert err.status_code == 409
+    assert err.status_code == 400  # a 409 makes ElevenLabs' SDKs retry with an empty body
     detail = err.json()["detail"]
     assert detail["status"] == "sfx_not_installed" and detail["message"] == "Install it."
 
@@ -678,6 +678,42 @@ def test_with_timestamps_estimates_without_a_recognizer(client, engine, monkeypa
     assert len(ends) == 6 and ends[-1] == pytest.approx(SECONDS, abs=0.01)
 
 
+@pytest.mark.parametrize("seconds, chars", [(1, 3), (60, 900), (1, 4096)])
+def test_timed_stream_lines_stay_short_and_join_to_the_whole_take(seconds, chars):
+    import base64
+    import json as _json
+
+    ec = importlib.import_module("api.routers.elevenlabs_compat")
+    audio = bytes(range(256)) * (seconds * 48_000 // 256) + b"\x01\x02"
+    # A pause first, so an even split would put characters with the wrong audio.
+    times = [seconds * (0.5 + i / chars / 2) for i in range(chars)]
+    alignment = {"characters": ["\u5f20"] * chars, "character_start_times_seconds": times,
+                 "character_end_times_seconds": times}
+    raw = list(ec._timed_lines(audio, alignment, seconds))
+    assert max(map(len, raw)) < 128 * 1024 and all(line.endswith(b"\n") for line in raw)
+    lines = [_json.loads(line) for line in raw]
+    pieces = [base64.b64decode(line["audio_base64"]) for line in lines]
+    assert b"".join(pieces) == audio and all(len(piece) % 2 == 0 for piece in pieces)
+    heard = 0
+    for line, piece in zip(lines, pieces):
+        begins, heard = heard / 48_000, heard + len(piece)
+        for start in (line["alignment"] or {}).get("character_start_times_seconds", []):
+            assert begins - 0.01 <= start <= heard / 48_000 + 0.01
+    for key, values in alignment.items():
+        assert [v for line in lines for v in (line["alignment"] or {key: []})[key]] == values
+
+
+def test_a_long_timed_stream_never_sends_one_long_line(client, engine, monkeypatch):
+    """Pipecat's reader refuses a line over 512 KB: about 8 seconds of speech."""
+    asr = importlib.import_module("services.asr_backend")
+    monkeypatch.setattr(asr, "asr_model_missing_error", lambda **_k: {"error": "asr_model_missing"})
+    monkeypatch.setattr(engine, "generate", lambda self, text, **kw: torch.zeros(1, 24_000 * 20))
+    res = client.post("/elevenlabs/v1/text-to-speech/default/stream/with-timestamps",
+                      params={"output_format": "pcm_24000"}, json={"text": "A long reply."})
+    assert res.status_code == 200, res.text
+    assert max(map(len, res.content.splitlines())) < 128 * 1024
+
+
 def test_add_voice_creates_a_clone_profile(client, monkeypatch):
     pr = importlib.import_module("api.routers.profiles")
     seen = {}
@@ -696,6 +732,11 @@ def test_add_voice_creates_a_clone_profile(client, monkeypatch):
     assert res.json() == {"voice_id": "new-profile", "requires_verification": False}
     assert seen["name"] == "Narrator" and seen["kind"] == "clone"
     assert seen["language"] == "en" and seen["audio"] == b"first"
+
+    # The Python library sends "null" when no labels are given.
+    plain = client.post("/elevenlabs/v1/voices/add", data={"name": "Y", "labels": "null"},
+                        files=[("files", ("a.wav", b"x", "audio/wav"))])
+    assert plain.status_code == 200 and seen["language"] == "Auto"
 
     bad = client.post("/elevenlabs/v1/voices/add", data={"name": "X", "labels": "[1]"},
                       files=[("files", ("a.wav", b"x", "audio/wav"))])
@@ -792,9 +833,297 @@ def test_stream_input_speaks_each_sentence_then_finishes(client, engine):
     assert len(engine.calls) == 2
 
 
+def test_joined_mp3_pieces_decode_without_a_break(client, engine):
+    """The SDKs join the pieces into one file; the tag at the start of each
+    one was a broken packet there, and strict decoders stopped at it."""
+    import base64
+    import subprocess
+
+    from services.ffmpeg_utils import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        pytest.skip("needs FFmpeg")
+    path = "/elevenlabs/v1/text-to-speech/default/stream-input?output_format=mp3_44100_128"
+    joined = b""
+    with client.websocket_connect(path) as ws:
+        ws.send_json({"text": "Hello there. It is late. "})
+        ws.send_json({"text": ""})
+        while not (message := ws.receive_json()).get("isFinal"):
+            joined += base64.b64decode(message["audio"])
+    assert len(engine.calls) == 2 and b"ID3" not in joined
+    out = subprocess.run(
+        [ffmpeg, "-v", "error", "-xerror", "-f", "mp3", "-i", "pipe:0", "-ac", "1", "-f", "s16le", "pipe:1"],
+        input=joined, capture_output=True, timeout=60, check=False,
+    )
+    assert out.returncode == 0 and not out.stderr, out.stderr
+    assert len(out.stdout) / 2 / 44100 == pytest.approx(2 * SECONDS, abs=0.3)
+
+
+def test_a_listed_voice_names_the_model_of_its_language():
+    """ElevenLabs' JavaScript library rejects the whole list without it."""
+    entry = _el()._voice_entry("v1", "Narrator", "cloned", language="en")
+    assert all({"language", "model_id"} <= set(item) for item in entry["verified_languages"])
+    assert entry["verified_languages"]
+
+
+def test_refused_text_and_media_use_elevenlabs_error_shape(client, engine, monkeypatch):
+    from core.failure import InvalidMediaFileError
+
+    # Before the encoder check: installing FFmpeg would not help.
+    ffmpeg_utils = importlib.import_module("services.ffmpeg_utils")
+    with monkeypatch.context() as missing:
+        missing.setattr(ffmpeg_utils, "find_ffmpeg", lambda: None)
+        for text in ("", " "):
+            lines = [{"text": "Hello.", "voice_id": "default"}, {"text": text, "voice_id": "default"}]
+            for path, body in (("text-to-speech/default", {"text": text}),
+                               ("text-to-speech/default/with-timestamps", {"text": text}),
+                               ("text-to-dialogue", {"inputs": lines})):
+                empty = client.post(f"/elevenlabs/v1/{path}", json=body)
+                assert empty.status_code == 400, path
+                assert empty.json()["detail"]["status"] == "empty_input", path
+    assert not engine.calls
+
+    async def refuse(**kw):
+        raise InvalidMediaFileError()
+
+    monkeypatch.setattr(importlib.import_module("api.routers.profiles"), "create_profile", refuse)
+    playlist = client.post("/elevenlabs/v1/voices/add", data={"name": "X"},
+                           files=[("files", ("a.wav", b"x", "audio/wav"))])
+    assert playlist.status_code == 422
+    assert playlist.json()["detail"]["status"] == "invalid_media_file"
+
+
+@pytest.mark.parametrize("code", ["no_audio_track", "invalid_media_file"])
+def test_unusable_media_is_a_422_wherever_it_is_found(code):
+    """Speech to text reports it with OpenAI's 400."""
+    from api.routers.openai_compat import OpenAIError
+
+    assert _el()._error_response(OpenAIError(400, "No sound.", code=code), "POST").status_code == 422
+
+
+@pytest.mark.parametrize("method, status", [("POST", 400), ("DELETE", 409), ("GET", 409)])
+def test_only_a_post_conflict_becomes_a_400(method, status):
+    """A dub that is still stopping can be deleted later: 409 keeps saying so."""
+    from fastapi import HTTPException
+
+    assert _el()._error_response(HTTPException(409, "busy"), method).status_code == status
+
+
 def test_stream_input_rejects_a_bad_format(client):
     with client.websocket_connect("/elevenlabs/v1/text-to-speech/default/stream-input?output_format=flac_1") as ws:
         assert ws.receive_json()["error"] == "invalid_output_format"
+
+
+_MULTI = "/elevenlabs/v1/text-to-speech/{}/multi-stream-input?output_format=pcm_16000"
+
+
+def _until_final(ws, context_id):
+    """The texts spoken for ``context_id`` until its reply ends."""
+    spoken = []
+    while True:
+        message = ws.receive_json()
+        assert message["contextId"] == context_id
+        if message.get("isFinal"):
+            return spoken
+        assert message["audio"]
+        spoken.append("".join(message["normalizedAlignment"]["chars"]))
+
+
+def test_multi_stream_speaks_replies_as_livekit_and_pipecat_send_them(client, engine):
+    """One connection for the conversation; each reply names its context."""
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        # LiveKit: context_id, a flush after each sentence, then close_context.
+        ws.send_json({"text": " ", "voice_settings": {"speed": 1.1}, "context_id": "a"})
+        ws.send_json({"text": "Hello there. ", "context_id": "a", "flush": True})
+        ws.send_json({"text": "How are you ", "context_id": "a"})
+        ws.send_json({"context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Hello there.", "How are you"]
+        # Pipecat: a keep-alive without a context, a flush without text.
+        ws.send_json({"text": ""})
+        ws.send_json({"text": " ", "context_id": "b"})
+        ws.send_json({"text": "It is late", "context_id": "b"})
+        ws.send_json({"context_id": "b", "flush": True})
+        ws.send_json({"context_id": "b", "close_context": True})
+        assert _until_final(ws, "b") == ["It is late"]
+        # The end of the connection speaks what is left.
+        ws.send_json({"text": "Good", "context_id": "c"})
+        ws.send_json({"text": " night", "context_id": "c", "close_socket": True})
+        assert _until_final(ws, "c") == ["Good night"]
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "Only this", "context_id": "d", "close_socket": True})
+        assert _until_final(ws, "d") == ["Only this"]
+    assert [call.get("speed") for call in engine.calls][:2] == [pytest.approx(1.1)] * 2
+
+
+def test_multi_stream_auto_mode_speaks_a_whole_sentence_at_once(client, engine):
+    with client.websocket_connect(_MULTI.format("default") + "&auto_mode=true") as ws:
+        ws.send_json({"text": "Is it open?", "context_id": "a"})
+        assert "".join(ws.receive_json()["normalizedAlignment"]["chars"]) == "Is it open?"
+
+
+def test_multi_stream_failure_ends_one_reply_and_keeps_the_connection(client, engine, monkeypatch):
+    with client.websocket_connect(_MULTI.format("nobody")) as ws:
+        for _ in range(2):
+            ws.send_json({"text": "Hello. ", "context_id": "a", "flush": True})
+            failed = ws.receive_json()
+            assert (failed["error"], failed["contextId"]) == ("voice_not_found", "a")
+            assert ws.receive_json() == {"isFinal": True, "contextId": "a"}
+
+    async def broken(*_a):
+        raise ValueError("C:/private/path")
+
+    monkeypatch.setattr(_el(), "_ws_segment", broken)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "Hello. ", "context_id": "a", "flush": True})
+        failed = ws.receive_json()
+        assert failed["error"] == "internal_error" and "private" not in str(failed)
+
+
+def test_multi_stream_says_what_is_left_when_the_client_goes_quiet(client, engine, monkeypatch):
+    monkeypatch.setattr(_el(), "_WS_MIN_IDLE_S", 0.2)
+    with client.websocket_connect(_MULTI.format("default") + "&inactivity_timeout=0.2") as ws:
+        ws.send_json({"text": "Still here", "context_id": "a"})
+        assert _until_final(ws, "a") == ["Still here"]
+        assert ws.receive()["type"] == "websocket.close"
+
+
+def test_multi_stream_limits_refuse_new_text_and_keep_accepted_replies(client, engine, monkeypatch):
+    monkeypatch.setattr(_el(), "_WS_MAX_CONTEXTS", 1)
+    monkeypatch.setattr(_el(), "_WS_MAX_PENDING_CHARS", 20)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "Hello there", "context_id": "a"})
+        for extra in ({}, {"close_socket": True}):
+            ws.send_json({"text": "word", "context_id": "b", **extra})
+            refused = ws.receive_json()
+            assert (refused["error"], refused["contextId"]) == ("max_active_contexts_exceeded", "b")
+            assert ws.receive_json() == {"isFinal": True, "contextId": "b"}
+        # Refused as a whole: the reply stays open, so the client can go on.
+        for close in ("close_context", "close_socket"):
+            ws.send_json({"text": "far too much text", "context_id": "a", close: True})
+            assert ws.receive_json()["error"] == "text_too_long"
+        ws.send_json({"text": "far too much text", "context_id": "new"})
+        assert ws.receive_json()["error"] == "text_too_long"
+        assert ws.receive_json() == {"isFinal": True, "contextId": "new"}
+        ws.send_json({"text": " friend", "context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Hello there friend"]
+
+
+def _held_segment(monkeypatch):
+    """Speech that takes until the test sets ``release``."""
+    import asyncio
+    import threading
+
+    log, started, release = [], threading.Event(), threading.Event()
+
+    async def segment(_voice, text, *_a):
+        started.set()
+        try:
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        except asyncio.CancelledError:
+            log.append("cancelled")
+            raise
+        log.append(text)
+        return {"audio": "AAA=", "normalizedAlignment": {"chars": list(text)}}
+
+    monkeypatch.setattr(_el(), "_ws_segment", segment)
+    return log, started, release
+
+
+def test_multi_stream_a_slow_sentence_is_not_a_quiet_client(client, monkeypatch):
+    import time
+
+    monkeypatch.setattr(_el(), "_WS_MIN_IDLE_S", 0.1)
+    _, started, release = _held_segment(monkeypatch)
+    with client.websocket_connect(_MULTI.format("default") + "&inactivity_timeout=0.1") as ws:
+        ws.send_json({"text": "One. ", "context_id": "a"})
+        assert started.wait(10)
+        time.sleep(0.5)  # several idle limits
+        ws.send_json({"text": "Two. ", "context_id": "a", "close_context": True})
+        time.sleep(0.2)
+        release.set()
+        assert _until_final(ws, "a") == ["One.", "Two."]
+
+
+def test_multi_stream_refuses_text_for_a_closing_reply(client, monkeypatch):
+    _, started, release = _held_segment(monkeypatch)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "One.", "context_id": "a", "close_context": True})
+        assert started.wait(10)
+        ws.send_json({"text": "Two.", "context_id": "a", "close_socket": True})
+        refused = ws.receive_json()
+        assert (refused["error"], refused["contextId"]) == ("context_closing", "a")
+        release.set()
+        assert _until_final(ws, "a") == ["One."]
+        ws.send_json({"text": "Two.", "context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Two."]
+
+
+def test_multi_stream_a_reply_that_ends_during_a_refusal_ends_once(client, monkeypatch):
+    import asyncio
+
+    from starlette.websockets import WebSocket
+
+    _, started, release = _held_segment(monkeypatch)
+    send, finals = WebSocket.send_json, []
+
+    async def slow_refusal(self, data, *a, **k):
+        await send(self, data, *a, **k)
+        if data.get("isFinal"):
+            finals.append(data["contextId"])
+        if data.get("error"):  # the accepted reply finishes before this returns
+            release.set()
+            while not finals:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(WebSocket, "send_json", slow_refusal)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "One.", "context_id": "a", "close_context": True})
+        assert started.wait(10)
+        ws.send_json({"text": "Two.", "context_id": "a"})
+        assert ws.receive_json()["error"] == "context_closing"
+        assert _until_final(ws, "a") == ["One."]
+        ws.send_json({"text": "Next.", "context_id": "b", "close_context": True})
+        assert _until_final(ws, "b") == ["Next."]
+    assert finals == ["a", "b"]
+
+
+@pytest.mark.parametrize("closing", [{}, {"close_socket": True}])
+def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch, closing):
+    """Stopping a separate-process engine mid-sentence makes the next one wait
+    for it to load; LiveKit reconnects after ten seconds and never got sound."""
+    import time
+
+    from fastapi import FastAPI
+
+    log, started, release = _held_segment(monkeypatch)
+    app = FastAPI()
+    app.include_router(_el().router)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(_MULTI.format("default")) as ws:
+            ws.send_json({"text": "One. Two. ", "context_id": "a", **closing})
+            assert started.wait(10)
+        time.sleep(0.2)
+        release.set()
+        deadline = time.monotonic() + 10
+        while _el()._leaving_speakers and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert log == ["One."]  # finished, and nothing more was started
+
+
+def test_a_new_reply_does_not_wait_for_an_interrupted_one():
+    ec = _el()
+    old, new = ec._SpeechContext(), ec._SpeechContext()
+    old.ready, old.closing, old.served = ["two", "three"], True, 1
+    new.ready = ["hello"]
+    contexts = {"old": old, "new": new}
+    assert ec._next_context(contexts) == "new"
+    new.served, new.ready = 2, ["again"]
+    assert ec._next_context(contexts) == "old"  # nothing is lost either
+    new.ready, new.closing = [], True
+    assert ec._next_context(contexts) == "new"  # its end is reported at once
 
 
 @pytest.fixture()
@@ -906,3 +1235,21 @@ def test_character_timings_never_let_a_fallback_engine_download(monkeypatch):
     monkeypatch.setattr(openai_compat, "_transcribe_request", transcribe)
     asyncio.run(_el()._recognized_words([0.0] * 10, "en"))
     assert seen["require_installed"] is True
+
+
+def test_timings_never_use_an_online_recognizer_that_is_already_loaded(monkeypatch):
+    """The take holds the reply and a cloned voice; an installed recognizer is
+    asked for, and the active one can change after the first check."""
+    asr = importlib.import_module("services.asr_backend")
+
+    class Online:
+        id = "openai-compat-asr"
+
+    online = Online()
+    monkeypatch.setattr(asr, "get_active_asr_backend", lambda *_a, **_k: online)
+    monkeypatch.setattr(asr, "active_backend_id", lambda *_a, **_k: online.id)
+    monkeypatch.setattr(asr, "asr_disabled_payload", lambda: None)
+    monkeypatch.setattr(asr, "_transcribe_backend", online)
+    monkeypatch.setattr(asr, "_transcribe_backend_key", asr._backend_identity(online))
+    with pytest.raises(asr.ASRModelMissingError):
+        asr._load_warm_transcription_backend(require_installed=True)
