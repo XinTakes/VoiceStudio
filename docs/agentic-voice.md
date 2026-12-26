@@ -88,25 +88,31 @@ file that holds no readable audio (`invalid_media_file`, `no_audio_track`). The 
 `detail` field existing VoiceStudio clients read.
 
 Contract tests pin this surface in CI: `tests/test_agentic_provider_contract.py`
-(the pipecat/LiveKit request shape) and `tests/test_openai_sdk_contract.py`
+(the pipecat and LiveKit request shapes) and `tests/test_openai_sdk_contract.py`
 (drives every route through the official `openai` SDK).
 
 ## pipecat (recommended)
 
 [pipecat](https://github.com/pipecat-ai/pipecat) (BSD-2) runs as a Python
-library inside your own process — no extra server. Point its OpenAI TTS/STT
-services at VoiceStudio:
+library inside your own process — no extra server. For speech, use its
+ElevenLabs service with VoiceStudio's [ElevenLabs-compatible API](elevenlabs-api.md);
+for transcription, its OpenAI service:
 
 ```python
-from pipecat.services.openai.tts import OpenAITTSService
+import aiohttp
+from pipecat.services.elevenlabs.tts import ElevenLabsHttpTTSService
 from pipecat.services.openai.stt import OpenAISTTService
 
-tts = OpenAITTSService(
-    base_url="http://localhost:3900/v1",
+session = aiohttp.ClientSession()  # create it inside your async main(), and close it at the end
+
+tts = ElevenLabsHttpTTSService(
+    base_url="http://localhost:3900/elevenlabs",
     api_key="not-needed-locally",        # any string; VoiceStudio ignores it unless OMNIVOICE_API_KEY is set
-    voice="<your-voice-profile-id>",     # or its name; see GET /v1/audio/voices, or "default"
-    model="omnivoice",                   # or any installed engine id
-    sample_rate=24000,                   # matches VoiceStudio's default output
+    aiohttp_session=session,
+    sample_rate=24000,
+    settings=ElevenLabsHttpTTSService.Settings(
+        voice="<your-voice-profile-id>",  # see GET /v1/audio/voices, or "default"
+    ),
 )
 
 stt = OpenAISTTService(
@@ -115,8 +121,12 @@ stt = OpenAISTTService(
 )
 ```
 
+Speech uses VoiceStudio's active voice engine. Do not use pipecat's
+`OpenAITTSService` for speech: it accepts only OpenAI's own voice names, so your
+cloned voices stay silent, and pipecat plans to remove it after 6 January 2027.
+
 Drop those into any pipecat pipeline (VAD, turn-taking, and LLM stay local
-too). A minimal runnable example is in
+too). A minimal example is in
 [`examples/agentic/pipecat_minimal.py`](../examples/agentic/pipecat_minimal.py).
 
 ## LiveKit Agents
@@ -128,9 +138,16 @@ LiveKit media server alongside, but its OpenAI plugin takes the same
 ```python
 from livekit.plugins import openai
 
-tts = openai.TTS(base_url="http://localhost:3900/v1", api_key="x", voice="<profile-id>")
+tts = openai.TTS(
+    base_url="http://localhost:3900/v1", api_key="x", voice="<profile-id>",
+    response_format="pcm",  # sound starts after the first sentence
+)
 stt = openai.STT(base_url="http://localhost:3900/v1", api_key="x")
 ```
+
+LiveKit gives up when nothing arrives for 30 seconds. With its default `mp3`, a
+long reply is sent only once all of it is spoken, which can take longer on a slow
+computer; with `pcm` each sentence is sent as soon as it is ready.
 
 Choose LiveKit over pipecat only when you need its WebRTC/SIP scale; for a
 single local agent, pipecat is lighter.

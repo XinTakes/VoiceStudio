@@ -678,6 +678,42 @@ def test_with_timestamps_estimates_without_a_recognizer(client, engine, monkeypa
     assert len(ends) == 6 and ends[-1] == pytest.approx(SECONDS, abs=0.01)
 
 
+@pytest.mark.parametrize("seconds, chars", [(1, 3), (60, 900), (1, 4096)])
+def test_timed_stream_lines_stay_short_and_join_to_the_whole_take(seconds, chars):
+    import base64
+    import json as _json
+
+    ec = importlib.import_module("api.routers.elevenlabs_compat")
+    audio = bytes(range(256)) * (seconds * 48_000 // 256) + b"\x01\x02"
+    # A pause first, so an even split would put characters with the wrong audio.
+    times = [seconds * (0.5 + i / chars / 2) for i in range(chars)]
+    alignment = {"characters": ["\u5f20"] * chars, "character_start_times_seconds": times,
+                 "character_end_times_seconds": times}
+    raw = list(ec._timed_lines(audio, alignment, seconds))
+    assert max(map(len, raw)) < 128 * 1024 and all(line.endswith(b"\n") for line in raw)
+    lines = [_json.loads(line) for line in raw]
+    pieces = [base64.b64decode(line["audio_base64"]) for line in lines]
+    assert b"".join(pieces) == audio and all(len(piece) % 2 == 0 for piece in pieces)
+    heard = 0
+    for line, piece in zip(lines, pieces):
+        begins, heard = heard / 48_000, heard + len(piece)
+        for start in (line["alignment"] or {}).get("character_start_times_seconds", []):
+            assert begins - 0.01 <= start <= heard / 48_000 + 0.01
+    for key, values in alignment.items():
+        assert [v for line in lines for v in (line["alignment"] or {key: []})[key]] == values
+
+
+def test_a_long_timed_stream_never_sends_one_long_line(client, engine, monkeypatch):
+    """Pipecat's reader refuses a line over 512 KB: about 8 seconds of speech."""
+    asr = importlib.import_module("services.asr_backend")
+    monkeypatch.setattr(asr, "asr_model_missing_error", lambda **_k: {"error": "asr_model_missing"})
+    monkeypatch.setattr(engine, "generate", lambda self, text, **kw: torch.zeros(1, 24_000 * 20))
+    res = client.post("/elevenlabs/v1/text-to-speech/default/stream/with-timestamps",
+                      params={"output_format": "pcm_24000"}, json={"text": "A long reply."})
+    assert res.status_code == 200, res.text
+    assert max(map(len, res.content.splitlines())) < 128 * 1024
+
+
 def test_add_voice_creates_a_clone_profile(client, monkeypatch):
     pr = importlib.import_module("api.routers.profiles")
     seen = {}
@@ -988,3 +1024,21 @@ def test_character_timings_never_let_a_fallback_engine_download(monkeypatch):
     monkeypatch.setattr(openai_compat, "_transcribe_request", transcribe)
     asyncio.run(_el()._recognized_words([0.0] * 10, "en"))
     assert seen["require_installed"] is True
+
+
+def test_timings_never_use_an_online_recognizer_that_is_already_loaded(monkeypatch):
+    """The take holds the reply and a cloned voice; an installed recognizer is
+    asked for, and the active one can change after the first check."""
+    asr = importlib.import_module("services.asr_backend")
+
+    class Online:
+        id = "openai-compat-asr"
+
+    online = Online()
+    monkeypatch.setattr(asr, "get_active_asr_backend", lambda *_a, **_k: online)
+    monkeypatch.setattr(asr, "active_backend_id", lambda *_a, **_k: online.id)
+    monkeypatch.setattr(asr, "asr_disabled_payload", lambda: None)
+    monkeypatch.setattr(asr, "_transcribe_backend", online)
+    monkeypatch.setattr(asr, "_transcribe_backend_key", asr._backend_identity(online))
+    with pytest.raises(asr.ASRModelMissingError):
+        asr._load_warm_transcription_backend(require_installed=True)

@@ -18151,7 +18151,7 @@
   },
   "/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps": {
    "post": {
-    "description": "The same result as one newline-delimited JSON chunk.",
+    "description": "The same result as newline-delimited JSON, a piece of it per line.",
     "operationId": "text_to_speech_stream_with_timestamps_elevenlabs_v1_text_to_speech__voice_id__stream_with_timestamps_post",
     "parameters": [
      {
