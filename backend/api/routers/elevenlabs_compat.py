@@ -1847,24 +1847,22 @@ async def text_to_speech_multi_stream_input(
             receiving = asyncio.ensure_future(websocket.receive_json())
             if not isinstance(message, dict):
                 continue
-            ending = bool(message.get("close_socket"))
             cid = str(message.get("context_id") or message.get("contextId") or "default")
             text = message.get("text") if isinstance(message.get("text"), str) else ""
             context = contexts.get(cid)
             waiting = sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values())
             if text and waiting + len(text) > _WS_MAX_PENDING_CHARS:
-                # The whole message, its close included: the client can send it again.
+                # The whole message, any close included: the client can send it again.
                 await refuse(cid, "text_too_long", "Too much text is waiting to be spoken.")
-                if not ending:
-                    continue
-                text = ""
-            if context is None and text and not ending:
+                continue
+            if context is None and text:
                 if len(contexts) >= _WS_MAX_CONTEXTS:
                     await refuse(cid, "max_active_contexts_exceeded",
                                  "Too many replies are open on this connection.")
                     await websocket.send_json({"isFinal": True, "contextId": cid})
                     continue
                 context = contexts[cid] = _SpeechContext()
+            ending = bool(message.get("close_socket"))
             if context is not None and not context.closing:
                 if isinstance(message.get("voice_settings"), dict):
                     try:

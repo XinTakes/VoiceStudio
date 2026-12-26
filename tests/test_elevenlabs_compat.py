@@ -947,9 +947,12 @@ def test_multi_stream_speaks_replies_as_livekit_and_pipecat_send_them(client, en
         ws.send_json({"context_id": "b", "close_context": True})
         assert _until_final(ws, "b") == ["It is late"]
         # The end of the connection speaks what is left.
-        ws.send_json({"text": "Good night", "context_id": "c"})
-        ws.send_json({"close_socket": True})
+        ws.send_json({"text": "Good", "context_id": "c"})
+        ws.send_json({"text": " night", "context_id": "c", "close_socket": True})
         assert _until_final(ws, "c") == ["Good night"]
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "Only this", "context_id": "d", "close_socket": True})
+        assert _until_final(ws, "d") == ["Only this"]
     assert [call.get("speed") for call in engine.calls][:2] == [pytest.approx(1.1)] * 2
 
 
@@ -990,13 +993,15 @@ def test_multi_stream_limits_refuse_new_text_and_keep_accepted_replies(client, e
     monkeypatch.setattr(_el(), "_WS_MAX_PENDING_CHARS", 20)
     with client.websocket_connect(_MULTI.format("default")) as ws:
         ws.send_json({"text": "Hello there", "context_id": "a"})
-        ws.send_json({"text": "word", "context_id": "b"})
-        refused = ws.receive_json()
-        assert (refused["error"], refused["contextId"]) == ("max_active_contexts_exceeded", "b")
-        assert ws.receive_json() == {"isFinal": True, "contextId": "b"}
+        for extra in ({}, {"close_socket": True}):
+            ws.send_json({"text": "word", "context_id": "b", **extra})
+            refused = ws.receive_json()
+            assert (refused["error"], refused["contextId"]) == ("max_active_contexts_exceeded", "b")
+            assert ws.receive_json() == {"isFinal": True, "contextId": "b"}
         # Refused as a whole: the reply stays open, so the client can go on.
-        ws.send_json({"text": "far too much text", "context_id": "a", "close_context": True})
-        assert ws.receive_json()["error"] == "text_too_long"
+        for close in ("close_context", "close_socket"):
+            ws.send_json({"text": "far too much text", "context_id": "a", close: True})
+            assert ws.receive_json()["error"] == "text_too_long"
         ws.send_json({"text": " friend", "context_id": "a", "close_context": True})
         assert _until_final(ws, "a") == ["Hello there friend"]
 
