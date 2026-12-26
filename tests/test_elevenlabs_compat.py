@@ -994,20 +994,25 @@ def test_multi_stream_limits_refuse_new_text_and_keep_accepted_replies(client, e
         refused = ws.receive_json()
         assert (refused["error"], refused["contextId"]) == ("max_active_contexts_exceeded", "b")
         assert ws.receive_json() == {"isFinal": True, "contextId": "b"}
-        ws.send_json({"text": "far too much text", "context_id": "a"})
+        # Refused as a whole: the reply stays open, so the client can go on.
+        ws.send_json({"text": "far too much text", "context_id": "a", "close_context": True})
         assert ws.receive_json()["error"] == "text_too_long"
-        ws.send_json({"context_id": "a", "close_context": True})
-        assert _until_final(ws, "a") == ["Hello there"]
+        ws.send_json({"text": " friend", "context_id": "a", "close_context": True})
+        assert _until_final(ws, "a") == ["Hello there friend"]
 
 
-def _slow_segment(monkeypatch, seconds):
+def _held_segment(monkeypatch):
+    """Speech that takes until the test sets ``release``."""
     import asyncio
+    import threading
 
-    log = []
+    log, started, release = [], threading.Event(), threading.Event()
 
     async def segment(_voice, text, *_a):
+        started.set()
         try:
-            await asyncio.sleep(seconds)
+            while not release.is_set():
+                await asyncio.sleep(0.01)
         except asyncio.CancelledError:
             log.append("cancelled")
             raise
@@ -1015,19 +1020,21 @@ def _slow_segment(monkeypatch, seconds):
         return {"audio": "AAA=", "normalizedAlignment": {"chars": list(text)}}
 
     monkeypatch.setattr(_el(), "_ws_segment", segment)
-    return log
+    return log, started, release
 
 
 def test_multi_stream_a_slow_sentence_is_not_a_quiet_client(client, monkeypatch):
     import time
 
     monkeypatch.setattr(_el(), "_WS_MIN_IDLE_S", 0.1)
-    _slow_segment(monkeypatch, 1.0)
+    _, started, release = _held_segment(monkeypatch)
     with client.websocket_connect(_MULTI.format("default") + "&inactivity_timeout=0.1") as ws:
         ws.send_json({"text": "One. ", "context_id": "a"})
-        time.sleep(0.5)
-        ws.send_json({"text": "Two. ", "context_id": "a"})
-        ws.send_json({"context_id": "a", "close_context": True})
+        assert started.wait(10)
+        time.sleep(0.5)  # several idle limits
+        ws.send_json({"text": "Two. ", "context_id": "a", "close_context": True})
+        time.sleep(0.2)
+        release.set()
         assert _until_final(ws, "a") == ["One.", "Two."]
 
 
@@ -1038,17 +1045,18 @@ def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch)
 
     from fastapi import FastAPI
 
-    log = _slow_segment(monkeypatch, 0.5)
+    log, started, release = _held_segment(monkeypatch)
     app = FastAPI()
     app.include_router(_el().router)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         with client.websocket_connect(_MULTI.format("default")) as ws:
             ws.send_json({"text": "One. Two. ", "context_id": "a"})
-            time.sleep(0.2)
-        deadline = time.monotonic() + 5
-        while not log and time.monotonic() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.7)
+            assert started.wait(10)
+        time.sleep(0.2)
+        release.set()
+        deadline = time.monotonic() + 10
+        while _el()._leaving_speakers and time.monotonic() < deadline:
+            time.sleep(0.02)
     assert log == ["One."]  # finished, and nothing more was started
 
 

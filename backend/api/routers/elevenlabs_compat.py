@@ -1728,7 +1728,7 @@ class _SpeechContext:
 def _speaker_left(speaker) -> None:
     _leaving_speakers.discard(speaker)
     if not speaker.cancelled():
-        speaker.exception()  # seen: the client left while it was being answered
+        speaker.exception()  # seen: the client left
 
 
 def _next_context(contexts: dict[str, _SpeechContext]) -> Optional[str]:
@@ -1825,11 +1825,13 @@ async def text_to_speech_multi_stream_input(
         await websocket.send_json({"message": message, "error": error, "code": 1008, "contextId": cid})
 
     speaker = asyncio.create_task(speak())
+    receiving = asyncio.ensure_future(websocket.receive_json())
     try:
         while not ending:
-            try:
-                message = await asyncio.wait_for(websocket.receive_json(), timeout=timeout)
-            except asyncio.TimeoutError:
+            # Kept across idle checks: cancelling it could lose a message that
+            # arrives at that moment.
+            await asyncio.wait({receiving}, timeout=timeout)
+            if not receiving.done():
                 if speaking or any(context.ready or context.closing for context in contexts.values()):
                     continue
                 if contexts:  # the client forgot them: say what is left
@@ -1839,8 +1841,10 @@ async def text_to_speech_multi_stream_input(
                     continue
                 await websocket.close()
                 return
+            message = receiving.result()
             if speaker.done():
                 return
+            receiving = asyncio.ensure_future(websocket.receive_json())
             if not isinstance(message, dict):
                 continue
             ending = bool(message.get("close_socket"))
@@ -1849,7 +1853,10 @@ async def text_to_speech_multi_stream_input(
             context = contexts.get(cid)
             waiting = sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values())
             if text and waiting + len(text) > _WS_MAX_PENDING_CHARS:
+                # The whole message, its close included: the client can send it again.
                 await refuse(cid, "text_too_long", "Too much text is waiting to be spoken.")
+                if not ending:
+                    continue
                 text = ""
             if context is None and text and not ending:
                 if len(contexts) >= _WS_MAX_CONTEXTS:
@@ -1884,6 +1891,8 @@ async def text_to_speech_multi_stream_input(
         # A client that gave up on a slow sentence is about to connect again.
         # Cancelling it here would stop the engine's process, and the next
         # sentence would wait for the engine to load.
+        receiving.add_done_callback(_speaker_left)
+        receiving.cancel()
         gone = True
         wake.set()
         _leaving_speakers.add(speaker)

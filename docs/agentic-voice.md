@@ -184,9 +184,19 @@ tts = elevenlabs.TTS(
 )
 ```
 
-LiveKit waits 10 seconds for the first sound by default. If your computer needs
-longer, raise the `timeout` of the session's `tts_conn_options`
-(`APIConnectOptions`), or choose a faster voice engine.
+LiveKit waits 10 seconds for the first sound, then starts over. Give a computer
+that needs longer more time when you create the session, or choose a faster voice
+engine:
+
+```python
+from livekit.agents import AgentSession, APIConnectOptions
+from livekit.agents.voice.agent_session import SessionConnectOptions
+
+session = AgentSession(
+    tts=tts,  # plus your speech recognition, language model and voice detection
+    conn_options=SessionConnectOptions(tts_conn_options=APIConnectOptions(timeout=60)),
+)
+```
 
 ## OpenAI Agents SDK
 
