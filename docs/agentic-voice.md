@@ -152,6 +152,42 @@ computer; with `pcm` each sentence is sent as soon as it is ready.
 Choose LiveKit over pipecat only when you need its WebRTC/SIP scale; for a
 single local agent, pipecat is lighter.
 
+## Speak while the reply is still being written
+
+The setups above wait for whole sentences or replies. Pipecat's and LiveKit's
+ElevenLabs services can also keep one live connection open to VoiceStudio's
+[ElevenLabs-compatible API](elevenlabs-api.md) and send text as the language model
+writes it. Each sentence is spoken as soon as it is complete, and a new reply does
+not wait for the rest of one the listener interrupted.
+
+pipecat:
+
+```python
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
+
+tts = ElevenLabsTTSService(
+    url="ws://localhost:3900/elevenlabs",
+    api_key="not-needed-locally",
+    sample_rate=24000,
+    stop_frame_timeout_s=30,  # pipecat waits 3 seconds for the first sound by default
+    settings=ElevenLabsTTSService.Settings(voice="<your-voice-profile-id>"),
+)
+```
+
+LiveKit (`livekit-plugins-elevenlabs`):
+
+```python
+from livekit.plugins import elevenlabs
+
+tts = elevenlabs.TTS(
+    base_url="http://localhost:3900/elevenlabs/v1", api_key="x", voice_id="<profile-id>",
+)
+```
+
+LiveKit waits 10 seconds for the first sound by default. If your computer needs
+longer, raise the `timeout` of the session's `tts_conn_options`
+(`APIConnectOptions`), or choose a faster voice engine.
+
 ## OpenAI Agents SDK
 
 The [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/voice/quickstart/)
