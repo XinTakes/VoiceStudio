@@ -1060,7 +1060,38 @@ def test_multi_stream_refuses_text_for_a_closing_reply(client, monkeypatch):
         assert _until_final(ws, "a") == ["Two."]
 
 
-def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch):
+def test_multi_stream_a_reply_that_ends_during_a_refusal_ends_once(client, monkeypatch):
+    import asyncio
+
+    from starlette.websockets import WebSocket
+
+    _, started, release = _held_segment(monkeypatch)
+    send, finals = WebSocket.send_json, []
+
+    async def slow_refusal(self, data, *a, **k):
+        await send(self, data, *a, **k)
+        if data.get("isFinal"):
+            finals.append(data["contextId"])
+        if data.get("error"):  # the accepted reply finishes before this returns
+            release.set()
+            while not finals:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(WebSocket, "send_json", slow_refusal)
+    with client.websocket_connect(_MULTI.format("default")) as ws:
+        ws.send_json({"text": "One.", "context_id": "a", "close_context": True})
+        assert started.wait(10)
+        ws.send_json({"text": "Two.", "context_id": "a"})
+        assert ws.receive_json()["error"] == "context_closing"
+        assert _until_final(ws, "a") == ["One."]
+        ws.send_json({"text": "Next.", "context_id": "b", "close_context": True})
+        assert _until_final(ws, "b") == ["Next."]
+    assert finals == ["a", "b"]
+
+
+@pytest.mark.parametrize("closing", [{}, {"close_socket": True}])
+def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch, closing):
     """Stopping a separate-process engine mid-sentence makes the next one wait
     for it to load; LiveKit reconnects after ten seconds and never got sound."""
     import time
@@ -1072,7 +1103,7 @@ def test_multi_stream_a_client_that_leaves_does_not_stop_the_engine(monkeypatch)
     app.include_router(_el().router)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         with client.websocket_connect(_MULTI.format("default")) as ws:
-            ws.send_json({"text": "One. Two. ", "context_id": "a"})
+            ws.send_json({"text": "One. Two. ", "context_id": "a", **closing})
             assert started.wait(10)
         time.sleep(0.2)
         release.set()

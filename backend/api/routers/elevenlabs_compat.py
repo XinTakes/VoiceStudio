@@ -1822,8 +1822,9 @@ async def text_to_speech_multi_stream_input(
 
     async def refuse(cid: str, error: str, message: str) -> None:
         """Refuse one whole message, any close included; accepted replies go on."""
+        known = cid in contexts  # now: an accepted reply can finish while this is sent
         await websocket.send_json({"message": message, "error": error, "code": 1008, "contextId": cid})
-        if cid not in contexts:  # a reply that never started is over
+        if not known:  # a reply that never started is over
             await websocket.send_json({"isFinal": True, "contextId": cid})
 
     speaker = asyncio.create_task(speak())
@@ -1884,6 +1885,12 @@ async def text_to_speech_multi_stream_input(
                     if not context.closing:
                         close(context)
             wake.set()
+        while not speaker.done():  # say what is left, unless the client leaves
+            await asyncio.wait({speaker, receiving}, return_when=asyncio.FIRST_COMPLETED)
+            if receiving.done():
+                if isinstance(receiving.exception(), (WebSocketDisconnect, RuntimeError)):
+                    return
+                receiving = asyncio.ensure_future(websocket.receive_json())
         await speaker
         await websocket.close()
     except (WebSocketDisconnect, RuntimeError):
