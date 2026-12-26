@@ -8,7 +8,7 @@ admission, pronunciation dictionaries and the synthetic-audio watermark behave
 exactly as they do on ``/v1/audio/speech``.
 
 Supported: text to speech (``/v1/text-to-speech/{voice_id}``, ``/stream``,
-``/with-timestamps`` and the ``/stream-input`` WebSocket, every ``output_format`` family), speech to text (``/v1/speech-to-text``), the
+``/with-timestamps`` and the ``/stream-input`` and ``/multi-stream-input`` WebSockets, every ``output_format`` family), speech to text (``/v1/speech-to-text``), the
 voice changer (``/v1/speech-to-speech/{voice_id}``), sound effects
 (``/v1/sound-generation``), voice isolation (``/v1/audio-isolation``),
 multi-voice dialogue (``/v1/text-to-dialogue``), dubbing (``/v1/dubbing``),
@@ -1553,6 +1553,8 @@ def delete_history_item(history_item_id: str) -> dict:
 #: Speak without waiting for a sentence end once this much text is buffered
 #: (the last value of ElevenLabs' default chunk_length_schedule).
 _WS_MAX_BUFFER = 290
+#: Shortest pause between messages a client can ask to be cut off after.
+_WS_MIN_IDLE_S = 5.0
 # Sentence ends, including the full-width ones CJK text uses (\u3002 \uff01 \uff1f \uff1b).
 _SENTENCE_END = re.compile(
     # A Latin sentence end needs following whitespace (``3.5`` is not one); a
@@ -1661,7 +1663,7 @@ async def text_to_speech_stream_input(
         await websocket.send_json({"message": _message(exc.detail), "error": "invalid_output_format", "code": 1008})
         await websocket.close(code=1008)
         return
-    timeout = min(max(inactivity_timeout, 5.0), 180.0)
+    timeout = min(max(inactivity_timeout, _WS_MIN_IDLE_S), 180.0)
     settings: Optional[VoiceSettings] = None
     buffer = ""
     try:
@@ -1700,6 +1702,170 @@ async def text_to_speech_stream_input(
                 return
     except WebSocketDisconnect:
         return
+
+
+
+#: ElevenLabs allows five open contexts per connection; closed ones that still
+#: have text to speak count here too.
+_WS_MAX_CONTEXTS = 16
+_WS_MAX_PENDING_CHARS = 100_000
+_ENDS_A_SENTENCE = re.compile(r"[.!?\u2026\u3002\uff01\uff1f][\"'\u201d\u2019\u300d\u300f)\]]*\s*$")
+
+
+class _SpeechContext:
+    """One reply on a multi-context connection."""
+
+    def __init__(self) -> None:
+        self.settings: Optional[VoiceSettings] = None
+        self.buffer = ""
+        self.ready: list[str] = []
+        self.closing = False
+        self.served = 0
+
+
+def _next_context(contexts: dict[str, _SpeechContext]) -> Optional[str]:
+    """Whose turn it is: a finished reply first (only its end is left to
+    report), then the one that has waited longest, so a new reply is not held
+    up by the rest of one the listener interrupted."""
+    for cid, context in contexts.items():
+        if context.closing and not context.ready:
+            return cid
+    waiting = [cid for cid, context in contexts.items() if context.ready]
+    return min(waiting, key=lambda cid: contexts[cid].served, default=None)
+
+
+@router.websocket(ELEVENLABS_PREFIX + "/v1/text-to-speech/{voice_id}/multi-stream-input")
+async def text_to_speech_multi_stream_input(
+    websocket: WebSocket,
+    voice_id: str,
+    model_id: Optional[str] = None,
+    output_format: str = "mp3_44100_128",
+    language_code: Optional[str] = None,
+    inactivity_timeout: float = 20.0,
+    auto_mode: bool = False,
+) -> None:
+    """ElevenLabs' multi-context socket, which voice agents keep open for a
+    whole conversation. Each reply is a context: ``{"text": ..., "context_id":
+    ...}`` adds text, ``"flush": true`` speaks what is buffered,
+    ``"close_context": true`` ends the reply after its text is spoken, and
+    ``"close_socket": true`` ends them all. Empty text only keeps the
+    connection open. Every answer names its ``contextId``; ``isFinal`` ends a
+    reply. With ``auto_mode`` a sentence is spoken as soon as it is complete."""
+    import asyncio
+
+    from fastapi import WebSocketDisconnect
+
+    from api.dependencies import require_ws_access
+
+    if not await require_ws_access(websocket):
+        return
+    await websocket.accept()
+    try:
+        output_spec(output_format)
+    except HTTPException as exc:
+        await websocket.send_json({"message": _message(exc.detail), "error": "invalid_output_format", "code": 1008})
+        await websocket.close(code=1008)
+        return
+    timeout = min(max(inactivity_timeout, _WS_MIN_IDLE_S), 180.0)
+    contexts: dict[str, _SpeechContext] = {}
+    wake = asyncio.Event()
+    ending = False
+
+    async def speak() -> None:
+        turn = 0
+        while True:
+            cid = _next_context(contexts)
+            if cid is None:
+                if ending and not contexts:
+                    return
+                wake.clear()
+                await wake.wait()
+                continue
+            context = contexts[cid]
+            if not context.ready:
+                del contexts[cid]
+                await websocket.send_json({"isFinal": True, "contextId": cid})
+                continue
+            turn += 1
+            context.served = turn
+            try:
+                frame = await _ws_segment(voice_id, context.ready.pop(0), context.settings,
+                                          model_id, language_code, output_format)
+            except HTTPException as exc:
+                # Ends this reply only; the final message frees a waiting client.
+                frame = {"message": _message(exc.detail), "error": _status_slug(exc), "code": 1011}
+            except Exception:  # noqa: BLE001 - one reply fails, the conversation goes on
+                logger.exception("Live speech failed")
+                frame = {"message": "Speech could not be generated.", "error": "internal_error", "code": 1011}
+            if "error" in frame:
+                context.ready, context.buffer, context.closing = [], "", True
+            await websocket.send_json({**frame, "contextId": cid})
+
+    def close(context: _SpeechContext) -> None:
+        ready, context.buffer = take_ready_text(context.buffer, flush=True)
+        context.ready += ready
+        context.closing = True
+
+    async def refuse(error: str, message: str) -> None:
+        await websocket.send_json({"message": message, "error": error, "code": 1008})
+        await websocket.close(code=1008)
+
+    speaker = asyncio.create_task(speak())
+    try:
+        while not ending:
+            try:
+                message = await asyncio.wait_for(websocket.receive_json(), timeout=timeout)
+            except asyncio.TimeoutError:
+                if any(context.ready or context.closing for context in contexts.values()):
+                    continue  # still speaking
+                if contexts:  # the client forgot them: say what is left
+                    for context in contexts.values():
+                        close(context)
+                    wake.set()
+                    continue
+                await websocket.close()
+                return
+            if speaker.done():
+                return
+            if not isinstance(message, dict):
+                continue
+            ending = bool(message.get("close_socket"))
+            cid = str(message.get("context_id") or message.get("contextId") or "default")
+            text = message.get("text") if isinstance(message.get("text"), str) else ""
+            context = contexts.get(cid)
+            if context is None and text and not ending:
+                if len(contexts) >= _WS_MAX_CONTEXTS:
+                    await refuse("max_active_contexts_exceeded", "Too many replies are open on this connection.")
+                    return
+                context = contexts[cid] = _SpeechContext()
+            if context is not None and not context.closing:
+                if isinstance(message.get("voice_settings"), dict):
+                    try:
+                        context.settings = VoiceSettings(**message["voice_settings"])
+                    except ValueError:
+                        context.settings = None
+                context.buffer += text
+                if sum(len(c.buffer) + sum(map(len, c.ready)) for c in contexts.values()) > _WS_MAX_PENDING_CHARS:
+                    await refuse("text_too_long", "Too much text is waiting to be spoken.")
+                    return
+                flush = bool(message.get("flush")) or (
+                    auto_mode and _ENDS_A_SENTENCE.search(context.buffer) is not None)
+                ready, context.buffer = take_ready_text(context.buffer, flush=flush)
+                context.ready += ready
+                if message.get("close_context"):
+                    close(context)
+            if ending:
+                for context in contexts.values():
+                    if not context.closing:
+                        close(context)
+            wake.set()
+        await speaker
+        await websocket.close()
+    except (WebSocketDisconnect, RuntimeError):
+        return  # the client left
+    finally:
+        if not speaker.cancel() and not speaker.cancelled():
+            speaker.exception()  # seen: the client left mid-reply
 
 
 router.include_router(_http)
