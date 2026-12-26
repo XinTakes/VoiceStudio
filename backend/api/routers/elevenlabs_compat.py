@@ -1209,9 +1209,10 @@ async def _recognized_words(samples, language: Optional[str]) -> tuple[list[dict
     return words, "recognized" if words else "estimated"
 
 
-async def _speech_with_timestamps(voice_id: str, body: TextToSpeechRequest, output_format: str) -> JSONResponse:
-    import base64
-
+async def _speech_with_timestamps(
+    voice_id: str, body: TextToSpeechRequest, output_format: str,
+) -> tuple[bytes, dict, str]:
+    """The encoded take, its character timings, and how they were found."""
     import numpy as np
 
     from services.speech_alignment import character_alignment, speech_bounds
@@ -1227,14 +1228,38 @@ async def _speech_with_timestamps(voice_id: str, body: TextToSpeechRequest, outp
         speech=speech_bounds(samples, _SOURCE_RATE),
     )
     audio = await _tensor_response(samples.reshape(-1, 1), _SOURCE_RATE, output_format)
-    return JSONResponse(
-        {
-            "audio_base64": base64.b64encode(audio.body).decode("ascii"),
-            "alignment": alignment,
-            "normalized_alignment": alignment,
-        },
-        headers={"X-OmniVoice-Alignment": method},
-    )
+    return bytes(audio.body), alignment, method
+
+
+def _timed_audio(audio: bytes, alignment: Optional[dict]) -> dict:
+    import base64
+
+    return {
+        "audio_base64": base64.b64encode(audio).decode("ascii"),
+        "alignment": alignment,
+        "normalized_alignment": alignment,
+    }
+
+
+#: One line of ``/stream/with-timestamps`` holds at most this much audio and
+#: this many characters. Clients read line by line, and some refuse a long line:
+#: aiohttp (Pipecat) stops at 512 KB, about 8 seconds of 24 kHz PCM.
+_TIMED_LINE_BYTES = 48_000
+_TIMED_LINE_CHARS = 400
+
+
+def _timed_lines(audio: bytes, alignment: dict):
+    """The take and its timings in order, as short lines of JSON. Times count
+    from the start of the take on every line."""
+    chars = len(alignment["characters"])
+    count = max(1, -(-len(audio) // _TIMED_LINE_BYTES), -(-chars // _TIMED_LINE_CHARS))
+    size = -(-len(audio) // count)
+    size += size % 2  # never half a 16-bit sample
+    for i in range(count):
+        first, last = i * chars // count, (i + 1) * chars // count
+        part = {key: values[first:last] for key, values in alignment.items()}
+        line = _timed_audio(audio[i * size:(i + 1) * size], part if last > first else None)
+        yield json.dumps(line, ensure_ascii=False).encode() + b"\n"
 
 
 @_http.post("/v1/text-to-speech/{voice_id}/with-timestamps")
@@ -1247,7 +1272,8 @@ async def text_to_speech_with_timestamps(
     Timings come from recognizing the take when a speech-recognition model is
     installed (``X-OmniVoice-Alignment: recognized``), else they are estimated
     from the speech span (``estimated``)."""
-    return await _speech_with_timestamps(voice_id, body, output_format)
+    audio, alignment, method = await _speech_with_timestamps(voice_id, body, output_format)
+    return JSONResponse(_timed_audio(audio, alignment), headers={"X-OmniVoice-Alignment": method})
 
 
 @_http.post("/v1/text-to-speech/{voice_id}/stream/with-timestamps")
@@ -1256,14 +1282,10 @@ async def text_to_speech_stream_with_timestamps(
     body: TextToSpeechRequest,
     output_format: str = Query(default="mp3_44100_128"),
 ) -> StreamingResponse:
-    """The same result as one newline-delimited JSON chunk."""
-    full = await _speech_with_timestamps(voice_id, body, output_format)
-
-    async def lines():
-        yield full.body + b"\n"
-
-    return StreamingResponse(lines(), media_type="application/x-ndjson",
-                             headers={"X-OmniVoice-Alignment": full.headers["x-omnivoice-alignment"]})
+    """The same result as newline-delimited JSON, a piece of it per line."""
+    audio, alignment, method = await _speech_with_timestamps(voice_id, body, output_format)
+    return StreamingResponse(_timed_lines(audio, alignment), media_type="application/x-ndjson",
+                             headers={"X-OmniVoice-Alignment": method})
 
 
 # ── Voice cloning ───────────────────────────────────────────────────────────

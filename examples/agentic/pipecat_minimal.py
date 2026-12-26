@@ -60,7 +60,7 @@ async def main() -> None:
 
     async with aiohttp.ClientSession() as session:
         stt, tts = build_services(session)
-        print("VoiceStudio STT + TTS services constructed against", OMNIVOICE_URL)
+        print("Services for", OMNIVOICE_URL, "ready:", stt, tts)
         print("Wire `stt` and `tts` into your pipecat Pipeline with a transport")
         print("and an LLM service. See docs/agentic-voice.md.")
 
