@@ -670,29 +670,45 @@ test-only PR. Docker Hub overview edits still publish through the small
 - **Local-first:** no new outbound calls, and the app must work fully offline
   with every prompt declined. The only sanctioned ones are:
   - **First-run setup the user starts:** the pinned, SHA-256-verified
-    ffmpeg/ffprobe download from GitHub (`zackees/ffmpeg_bins`) when no usable
+    ffmpeg/ffprobe download from GitHub (`zackees/ffmpeg_bins`, or the same
+    hash-pinned file through gh-proxy.com when GitHub fails or crawls) when no usable
     copy is found (`backend/services/media_tools.py`); the huggingface.co vs
     hf-mirror.com reachability probe that picks a download endpoint on
     restricted networks, skipped when the user set an endpoint
     (`backend/services/endpoint_race.py`); the dependency install's download
     of the packages pinned in `uv.lock`, from their locked URLs or the
     regional mirror the user chose or the Auto region selected (including a
-    hash-preserving PyPI failover after a confirmed transient origin failure), including the
+    hash-preserving PyPI or PyTorch failover after a confirmed transient origin failure), including the
     parallel multi-connection wheel prefetch
-    (`electron/src/main/wheel-prefetch.ts`; owner-approved 2026-10-27), with the
+    (`electron/src/main/wheel-prefetch.ts`; owner-approved 2026-10-27) and the
+    nine hash-pinned build tools that replace a package index on the mirror or
+    where pypi.org is blocked (`electron/src/main/build-tools.ts`), with the
     same prefetch for the CPU, ROCm or cu126 PyTorch wheels, read from the
-    PyTorch index page uv uses and checked against its sha256
+    PyTorch index page uv uses, or for CPU and cu126 from
+    mirrors.aliyun.com/pytorch-wheels, and checked against a sha256 from that
+    page, `uv.lock` or the app
     (`electron/src/main/torch-overlay-prefetch.ts`), and on
     NVIDIA hosts the one cuDNN 8 wheel outside the lock, fetched the same way
     from its pinned PyPI URL or that mirror
     (`electron/src/main/cudnn8-wheel.ts`, only during setup or repair); the
     Auto region's speed check, which reads the start of one locked wheel from
-    files.pythonhosted.org and mirrors.aliyun.com (one ranged request each,
-    timed out, no retries) and keeps PyPI on any doubt
-    (`electron/src/main/pypi-mirror.ts`); a user-clicked setup connection check
+    files.pythonhosted.org and mirrors.aliyun.com, and on Windows and Linux of
+    one PyTorch wheel from download-r2.pytorch.org and mirrors.aliyun.com
+    (owner-requested 2026-12-27; one ranged request each,
+    timed out, no retries) and keeps the original server on any doubt
+    (`electron/src/main/pypi-mirror.ts`); after a failed `bun run setup:api`,
+    the same small read of one locked PyPI, PyTorch and GitHub file and of its
+    mirror and of pypi.org's index page for hatchling, then the locked files,
+    the pinned build tools and uv's managed Python from the mirrors of the
+    servers that did not answer (`electron/scripts/source-mirrors.mjs`); a user-clicked setup connection check
     requesting 256 KiB from the affected package's pinned URL through the setup
     proxy, bounded to 15 seconds, with no upload; and Hugging Face model downloads
-    (gated on install state or an explicit user action).
+    gated on install state or an explicit user action (when huggingface.co and hf-mirror.com both fail in automatic endpoint
+    mode, the same files from modelscope.cn, owner-approved 2026-12-27: only
+    ungated models listed with SHA-256 fingerprints in
+    `backend/config/model_files.json`, written by
+    `scripts/export_model_files.py`; rerun it after changing a pinned
+    revision; `backend/services/modelscope_source.py`).
   - **Windows ROCm setup the user explicitly selects** (owner-approved
     2026-10-26; extended 2026-11-09): the matched AMD SDK and PyTorch wheels
     from `repo.radeon.com` and `stable.repo.amd.com/rocm/whl-next/`, the pinned
@@ -712,13 +728,20 @@ test-only PR. Docker Hub overview edits still publish through the small
     interpreter (`electron/src/main/ipc.ts`).
   - **Optional engine installs the user starts** (owner-approved 2026-11-07):
     clicking Install or Repair on an optional engine fetches its upstream
-    source from GitHub (a shallow clone of the branch tip, then the reviewed
-    commit, or that commit's source archive when the clone or checkout fails),
-    plus any helper sources the engine needs as GitHub archives at pinned
-    commits (CosyVoice: Matcha-TTS, PyWorld and World); a uv-managed Python from
+    source from GitHub (the archive of the reviewed commit, plus any helper
+    sources it needs, such as CosyVoice's Matcha-TTS, PyWorld and World). Each
+    archive must match a pinned SHA-256 of its files (`_SOURCE_DIGESTS` in
+    `backend/services/sidecar_install.py`; update it with the commit), so it may
+    come through `gh-proxy.com` when GitHub fails or crawls (owner-requested
+    2026-12-27); a shallow git clone is the last resort. The audio.cpp runtime
+    is one hash-pinned GitHub release archive with the same proxy as its second
+    source (`backend/services/audiocpp_runtime_install.py`). A uv-managed Python from
     `astral-sh/python-build-standalone` GitHub Releases (or the regional mirror)
     when the engine needs a version that is not installed; its Python packages
-    from PyPI or the user's chosen mirror; the host's PyTorch build from
+    from PyPI or the user's chosen mirror, and only when that fails and the
+    user set no other index, the engine's hash-pinned list from
+    mirrors.aliyun.com (`backend/services/engine_package_locks.py`,
+    owner-requested 2026-12-27); the host's PyTorch build from
     `download.pytorch.org` (`cu128` or `cpu`; on Linux AMD hosts, engines with
     ROCm support use the ROCm index that publishes their Torch version, which a
     user-set `OMNIVOICE_TORCH_INDEX` replaces), where uv may also resolve other
@@ -727,7 +750,9 @@ test-only PR. Docker Hub overview edits still publish through the small
     (`backend/services/sidecar_install.py`). Engines that skip that step
     download weights on first use, under the Hugging Face model downloads above. Torch is pinned
     to an exact version; other packages follow the engine's own requirements
-    (exact, ranged or unpinned). Nothing is hash-pinned. Checking whether an
+    (exact, ranged or unpinned). Only the source archives and the mirror lists
+    are hash-pinned; rewrite the lists with `scripts/lock_engine_packages.py`
+    after changing an engine's packages. Checking whether an
     engine is installed downloads nothing.
   - **Galleries the user opens or enables:** the community gallery manifest
     from jsDelivr plus its GitHub-hosted previews

@@ -37,6 +37,7 @@ def mt(monkeypatch, tmp_path):
     for op in mt_mod._ops.values():
         op.update(state="idle", progress=0.0, error=None)
     mt_mod._version_cache.clear()
+    monkeypatch.setattr(mt_mod.pinned_download, "_RETRY_PAUSE_S", 0.0)
     # Never let a test inherit a real user override.
     _OVERRIDE_KEYS = ("FFMPEG_PATH", "FFPROBE_PATH", "OMNIVOICE_FFPROBE_PATH")
     for key in _OVERRIDE_KEYS:
@@ -123,31 +124,17 @@ def test_ytdlp_reports_module_version_without_binary(mt):
     assert st["version"]
 
 
-# ── download validation ─────────────────────────────────────────────────────
-
-def test_download_rejects_checksum_mismatch(mt, tmp_path):
-    payload = b"not the pinned bytes"
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
-        with pytest.raises(RuntimeError, match="checksum"):
-            mt._download("https://example.test/x.zip", str(tmp_path / "x.zip"),
-                         hashlib.sha256(b"something else").hexdigest(),
-                         len(payload), op="acquire")
-
-
-def test_download_rejects_size_mismatch(mt, tmp_path):
-    payload = b"abc"
-    with patch("urllib.request.urlopen", return_value=_FakeResponse(payload)):
-        with pytest.raises(RuntimeError, match="size"):
-            mt._download("https://example.test/x.zip", str(tmp_path / "x.zip"),
-                         hashlib.sha256(payload).hexdigest(), 9999, op="acquire")
-
-
-def test_download_refuses_plain_http(mt, tmp_path):
-    with pytest.raises(ValueError, match="https"):
-        mt._download("http://example.test/x.zip", str(tmp_path / "x.zip"), "0" * 64, 1, op="acquire")
-
-
 # ── acquisition ─────────────────────────────────────────────────────────────
+
+def test_the_pinned_media_tools_have_a_second_source(mt, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(mt.pinned_download, "download", lambda url, *_a, mirrors=(), **_k: seen.update(
+        url=url, mirrors=mirrors) or (_ for _ in ()).throw(OSError("stop here")))
+    with pytest.raises(OSError, match="stop here"):
+        mt._do_acquire()
+    assert seen["url"].startswith("https://github.com/")
+    assert seen["mirrors"] == ("https://gh-proxy.com/" + seen["url"],)
+
 
 def _patched_bundle(mt, monkeypatch, payload: bytes):
     monkeypatch.setattr(mt, "_expected_bundle", lambda: (
@@ -155,6 +142,25 @@ def _patched_bundle(mt, monkeypatch, payload: bytes):
         hashlib.sha256(payload).hexdigest(),
         len(payload),
     ))
+
+
+def test_a_failed_download_goes_on_at_the_next_start(mt, monkeypatch):
+    payload = _make_zip([f"plat/{mt._exe('ffmpeg')}", f"plat/{mt._exe('ffprobe')}"])
+    _patched_bundle(mt, monkeypatch, payload)
+    monkeypatch.setattr(mt, "_binary_runs", lambda p: True)
+    found = []
+
+    def download(_url, dest, *_args, **_kwargs):
+        found.append(os.path.getsize(dest) if os.path.exists(dest) else 0)
+        with open(dest, "wb") as f:
+            f.write(payload if len(found) == 2 else payload[:30])
+        if len(found) == 1:
+            raise OSError("connection reset")
+
+    monkeypatch.setattr(mt.pinned_download, "download", download)
+    assert mt.acquire_bundled(wait=True)["state"] == "error"
+    assert mt.acquire_bundled(wait=True)["state"] == "done"
+    assert found == [0, 30]
 
 
 def test_acquire_installs_when_checksum_and_probe_pass(mt, monkeypatch):
@@ -690,3 +696,31 @@ def test_restore_ytdlp_propagates_overlay_stat_denial(mt, monkeypatch):
     with pytest.raises(PermissionError, match='overlay access denied'):
         mt.restore_ytdlp()
     assert mt._ops['ytdlp_update']['version'] == '2099.01.01'
+
+
+def test_restoring_ytdlp_ends_an_update_still_downloading(mt, tmp_path, monkeypatch):
+    installed = []
+    monkeypatch.setattr(mt, "_fetch_pypi_ytdlp", lambda: ("2099.1.1", "https://pypi.test/y.whl", "0" * 64))
+    monkeypatch.setattr(mt, "_install_staged_directory", lambda *_a: installed.append(True))
+    monkeypatch.setattr(mt, "_read_ytdlp_version", lambda _path: "2099.1.1")
+
+    def download(_url, dest, *_a, **_k):
+        with zipfile.ZipFile(dest, "w") as zf:
+            zf.writestr("yt_dlp/version.py", "__version__ = '2099.1.1'")
+        mt.restore_ytdlp()  # the user goes back while the wheel is arriving
+
+    monkeypatch.setattr(mt.pinned_download, "download", download)
+    state = mt.update_ytdlp(wait=True)
+    assert installed == []
+    assert (state["state"], state["error"]) == ("idle", None)
+
+
+def test_a_restore_that_fails_does_not_leave_the_update_running(mt, monkeypatch):
+    def locked(_path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(mt, "_tool_path_exists", locked)
+    mt._set_op("ytdlp_update", state="running")
+    with pytest.raises(PermissionError):
+        mt.restore_ytdlp()
+    assert mt._op_snapshot()["ytdlp_update"]["state"] == "idle"

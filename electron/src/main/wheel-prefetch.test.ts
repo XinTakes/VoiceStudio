@@ -2,14 +2,15 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import type { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  HttpStatusError,
   PREFETCH_MIN_BYTES,
   RangeUnsupportedError,
   downloadSegmented,
@@ -211,6 +212,128 @@ describe('segmented download (#3411)', () => {
     expect((await readFile(dest)).equals(data)).toBe(true);
   });
 
+  /** Every connection delivers `limit` bytes of its range and then drops. */
+  function droppingTransport(limit: number) {
+    const starts: number[] = [];
+    let sent = 0;
+    const transport: RangeTransport = async (_url, start, end) => {
+      starts.push(start);
+      return (async function* () {
+        const piece = data.subarray(start, Math.min(end + 1, start + limit));
+        sent += piece.length;
+        yield piece;
+        if (start + limit <= end) throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+      })();
+    };
+    return { transport, starts, sent: () => sent };
+  }
+
+  it('finishes on a line that never carries a whole chunk', async () => {
+    const dir = await scratch();
+    const { transport, sent } = droppingTransport(300);
+    const progress: number[] = [];
+    await downloadSegmented(join(dir, 'w.whl'), {
+      urls: ['https://example.test/w.whl'],
+      sha256: sha(data),
+      size: data.length,
+      connections: 2,
+      chunkBytes: 5_000,
+      transport,
+      signal: new AbortController().signal,
+      retryDelayMs: 0,
+      onProgress: (received) => progress.push(received),
+    });
+    expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+    // Nothing that arrived was fetched twice, and progress never went back.
+    expect(sent()).toBe(data.length);
+    expect(progress).toEqual([...progress].sort((a, b) => a - b));
+  });
+
+  it('continues inside a chunk after setup was closed', async () => {
+    const dir = await scratch();
+    const stop = new AbortController();
+    const options = {
+      urls: ['https://example.test/w.whl'],
+      sha256: sha(data),
+      size: data.length,
+      connections: 1,
+      chunkBytes: 5_000,
+      retryDelayMs: 0,
+    };
+    await expect(
+      downloadSegmented(join(dir, 'w.whl'), {
+        ...options,
+        transport: async (_url, start) =>
+          (async function* () {
+            yield data.subarray(start, start + 1_234);
+            stop.abort(new Error('closed'));
+            throw new Error('closed');
+          })(),
+        signal: stop.signal,
+      }),
+    ).rejects.toThrow('closed');
+    const resumed = memoryTransport(data);
+    await downloadSegmented(join(dir, 'w.whl'), {
+      ...options,
+      transport: resumed.transport,
+      signal: new AbortController().signal,
+    });
+    expect(resumed.calls.map((call) => call.start)).toEqual([1_234, 5_000]);
+    expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+  });
+
+  it('stores the rest when the disk takes only part of a write', async () => {
+    const dir = await scratch();
+    const probe = await open(join(dir, 'probe'), 'w');
+    const prototype = Object.getPrototypeOf(probe) as typeof probe;
+    await probe.close();
+    const write = prototype.write as (...args: unknown[]) => Promise<{ bytesWritten: number }>;
+    const short = vi
+      .spyOn(prototype, 'write')
+      .mockImplementation(function (this: unknown, ...args: unknown[]) {
+        const [buffer, offset, length, position] = args as [Buffer, number, number, number];
+        return write.call(this, buffer, offset, Math.min(length, 700), position);
+      } as never);
+    try {
+      await downloadSegmented(join(dir, 'w.whl'), {
+        urls: ['https://example.test/w.whl'],
+        sha256: sha(data),
+        size: data.length,
+        connections: 2,
+        chunkBytes: 5_000,
+        transport: memoryTransport(data).transport,
+        signal: new AbortController().signal,
+      });
+      expect(short).toHaveBeenCalled();
+    } finally {
+      short.mockRestore();
+    }
+    expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+  });
+
+  it('ignores impossible positions in a damaged record', async () => {
+    const dir = await scratch();
+    const dest = join(dir, 'w.whl');
+    await writeFile(`${dest}.part`, Buffer.alloc(data.length));
+    const partial = { 0: 5_000, 1: -3, 7: 10, x: 4 };
+    const record = { url: 'https://example.test/w.whl', sha256: sha(data), size: data.length };
+    await writeFile(
+      `${dest}.part.json`,
+      JSON.stringify({ ...record, chunkBytes: 5_000, done: [], partial }),
+    );
+    const { transport, calls } = memoryTransport(data);
+    await downloadSegmented(dest, {
+      urls: [record.url],
+      sha256: record.sha256,
+      size: data.length,
+      connections: 1,
+      chunkBytes: 5_000,
+      transport,
+      signal: new AbortController().signal,
+    });
+    expect(calls.map((call) => call.start)).toEqual([0, 5_000]);
+  });
+
   it('moves from a mirror that cannot serve the file to the origin', async () => {
     const dir = await scratch();
     const { transport, calls } = memoryTransport(data);
@@ -229,6 +352,105 @@ describe('segmented download (#3411)', () => {
     });
     expect(calls.every((call) => call.url.includes('origin'))).toBe(true);
     expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+  });
+
+  it('moves on from a source that refuses every connection', async () => {
+    const dir = await scratch();
+    const { transport, calls } = memoryTransport(data, (url) =>
+      url.includes('blocked') ? new Error('connect ECONNREFUSED') : undefined,
+    );
+    const onSourceSwitch = vi.fn();
+    await downloadSegmented(join(dir, 'w.whl'), {
+      urls: ['https://blocked.test/w.whl', 'https://mirror.test/w.whl'],
+      sha256: sha(data),
+      size: data.length,
+      connections: 3,
+      chunkBytes: 2_500,
+      retryDelayMs: 1,
+      transport,
+      signal: new AbortController().signal,
+      onSourceSwitch,
+    });
+    expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+    expect(onSourceSwitch.mock.calls).toEqual([['blocked.test', 'mirror.test']]);
+    expect(calls.filter((call) => call.url.includes('mirror')).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'INVALID_CA',
+    'UNABLE_TO_DECRYPT_CERT_SIGNATURE',
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+  ])('does not move to another source on the certificate error %s', async (code) => {
+    const dir = await scratch();
+    const { transport, calls } = memoryTransport(data, (url) =>
+      url.includes('forged') ? Object.assign(new Error('bad certificate'), { code }) : undefined,
+    );
+    await expect(
+      downloadSegmented(join(dir, 'w.whl'), {
+        urls: ['https://forged.test/w.whl', 'https://mirror.test/w.whl'],
+        sha256: sha(data),
+        size: data.length,
+        connections: 1,
+        retryDelayMs: 1,
+        transport,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow('bad certificate');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('names the new source before it sends anything', async () => {
+    const dir = await scratch();
+    const stop = new AbortController();
+    const hosts: string[] = [];
+    await expect(
+      downloadSegmented(join(dir, 'w.whl'), {
+        urls: ['https://blocked.test/w.whl', 'https://silent.test/w.whl'],
+        sha256: sha(data),
+        size: data.length,
+        connections: 1,
+        retryDelayMs: 1,
+        transport: async (url) => {
+          if (url.includes('blocked')) throw new HttpStatusError(404, 'blocked.test');
+          stop.abort(new Error('still silent'));
+          throw new Error('still silent');
+        },
+        signal: stop.signal,
+        onProgress: (_received, host) => hosts.push(host),
+      }),
+    ).rejects.toThrow('still silent');
+    expect(hosts).toEqual(['blocked.test', 'silent.test']);
+  });
+
+  it('gives a connection its full tries on the source another one moved to', async () => {
+    const dir = await scratch();
+    let secondOnMirror = 0;
+    const transport: RangeTransport = async (url, start, end) => {
+      if (url.includes('blocked')) {
+        if (start !== 0) throw new Error('reset');
+        // By now the second connection has used up most of its tries here.
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        throw new HttpStatusError(404, 'blocked.test');
+      }
+      if (start !== 0 && secondOnMirror++ < 2) throw new Error('reset');
+      return Readable.from([data.subarray(start, end + 1)]);
+    };
+    const progress = vi.fn();
+    await downloadSegmented(join(dir, 'w.whl'), {
+      urls: ['https://blocked.test/w.whl', 'https://mirror.test/w.whl'],
+      sha256: sha(data),
+      size: data.length,
+      connections: 2,
+      chunkBytes: Math.ceil(data.length / 2),
+      retryDelayMs: 20,
+      transport,
+      signal: new AbortController().signal,
+      onProgress: progress,
+    });
+    expect((await readFile(join(dir, 'w.whl'))).equals(data)).toBe(true);
+    expect(progress.mock.calls[0]![1]).toBe('blocked.test');
+    expect(progress.mock.lastCall![1]).toBe('mirror.test');
   });
 
   it('deletes a file that does not match the lock instead of handing it to uv', async () => {
@@ -300,7 +522,12 @@ describe('prefetching planned wheels (#3411)', () => {
     const fileUrl = local.get(wheel.url)!;
     expect(fileUrl).toMatch(/^file:\/\/.*torch-2\.8\.0%2Bcu128-cp311-cp311-win_amd64\.whl$/);
     expect(sha(await readFile(fileURLToPath(fileUrl)))).toBe(wheel.sha256);
-    expect(transfer).toHaveBeenLastCalledWith('torch', data.length, data.length);
+    expect(transfer).toHaveBeenLastCalledWith(
+      'torch',
+      data.length,
+      data.length,
+      new URL(wheel.url).host,
+    );
     expect(log).toHaveBeenCalledWith(expect.stringContaining('over 8 connections'));
     for (const [line] of log.mock.calls) expect(line).not.toMatch(/^Download(ing|ed)\b/);
   });

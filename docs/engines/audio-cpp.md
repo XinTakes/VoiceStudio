@@ -50,7 +50,10 @@ into the installed binary and selects the best available device. VoiceStudio dri
 
 VoiceStudio runs `audiocpp_server --list-devices` once per installed binary,
 prefers CUDA, ROCm, Metal, then a discrete Vulkan GPU, and keeps CPU as a safe
-fallback. Device numbers are local to each backend registry. The Q8_0 GGUF is
+fallback. If the automatic choice cannot run a model at all, for example because
+of a faulty graphics driver or too little memory, the same request is repeated on
+the next device and that model stays there until VoiceStudio restarts. A device
+you chose yourself is never replaced. Device numbers are local to each backend registry. The Q8_0 GGUF is
 approximately 4.73 GiB, plus runtime memory.
 
 For Breeze-TTS-2 and dots.tts, allow about 6 GB of dedicated VRAM on CUDA,
@@ -62,16 +65,26 @@ HIP or discrete Vulkan GPUs. Metal and Vulkan integrated GPUs use unified memory
 On a supported desktop, install the model from **Settings → Models**, then use
 **Install** on the audio.cpp engine row (the TTS rows and the Sortformer
 diarisation row install the same shared runtime). VoiceStudio fetches
-the pinned archive, verifies its published size and SHA-256, rejects unsafe
-archive paths, probes its device list, and installs it under the update-surviving
+the pinned archive from GitHub, or the same file through `gh-proxy.com` when
+GitHub is blocked, drops the connection or crawls. It resumes an interrupted
+download for as long as each connection brings it further, and **Install** goes on
+from what a failed try left. It verifies the published size and SHA-256, rejects unsafe archive paths, probes its device list, and installs it under the update-surviving
 app-data engine directory. The action is explicit; generation never downloads
 or updates executable code.
+
+**Cancel** next to a running runtime install stops it. An audio.cpp runtime
+already in use stays as it is; the next install downloads the file again. If the
+self-check fails, the error names what this computer lacks.
 
 **Linux system libraries.** The v0.9.7 Linux prebuilts need GLIBC 2.38 or newer,
 which includes the Ubuntu 24.04 base of the VoiceStudio Docker image. On an older
 system the install stops at its self-check and names the missing version. Use
 pyannote for diarisation there, or point `OMNIVOICE_AUDIOCPP_BIN` at a runtime
 built on that system.
+
+**Windows without a graphics driver.** On a virtual machine, or before the
+graphics driver is installed, audio.cpp runs on the CPU. After you install the
+driver it finds the GPU at the next start of VoiceStudio.
 
 **Docker.** The Linux prebuilt crashes at startup, even on CPU, when the system
 has no Vulkan driver (ICD) at all. The Docker image therefore ships Mesa's
@@ -91,9 +104,11 @@ For a user-managed runtime:
 
 1. Download the v0.9.7 prebuilt for your platform from
    [audio.cpp releases](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.7)
-   and extract it. Use the Vulkan archive on Windows, or the `vulkan-portable` one on
-   Linux (the plain Linux build stops with an illegal instruction on some CPUs), for broad GPU
-   support, the CPU archive when Vulkan is unavailable, or the matching CUDA
+   and extract it. Use the `vulkan-portable` archive on Windows and Linux for broad GPU
+   support (the plain builds need newer processors). On Windows it also runs
+   without a graphics driver, on the CPU; on Linux, install a Vulkan driver
+   such as Mesa's software one if it crashes at start (see **Docker** above). Use the CPU archive to
+   never use the GPU, or the matching CUDA
    archive on Windows for NVIDIA. A Windows CUDA install needs both the
    `bin-…-cuda…` and matching `cudart-…-cuda…` archives extracted into the
    same directory, as required by upstream. Linux archives do not preserve the
@@ -104,7 +119,7 @@ For a user-managed runtime:
    | Archive | SHA-256 |
    |---|---|
    | `audio-v0.9.7-bin-windows-x64-cpu-portable.zip` | `d6eb194ad9e009d962ac0274825bb042e12d9db82976ca992d6c27cbc6bd078f` |
-   | `audio-v0.9.7-bin-windows-x64-vulkan.zip` | `cb0ba56ec98371c535703a1f2b86ea295a1298edfcd6aadb3d6d1fd468d992be` |
+   | `audio-v0.9.7-bin-windows-x64-vulkan-portable.zip` | `8adbafdc9156f6ed5b5e2d15c9e4ece773f5b21a532ff3e28f106b5e5222ae36` |
    | `audio-v0.9.7-bin-windows-x64-cuda12.4.zip` | `441597172ea58ce1ff8d0b78e30e65dbc71897cb8d2abd6df0bc717e64120cce` |
    | `audio-v0.9.7-cudart-windows-x64-cuda12.4.zip` | `4a4118d416c211671709c2237cd0ea3b8be4783f02ad894dff8571fabf4cc99a` |
    | `audio-v0.9.7-bin-windows-x64-cuda13.3.zip` | `151c940ec23a0cfa1b6daba554f086bc4e232762095350c6f519c104b30125c7` |

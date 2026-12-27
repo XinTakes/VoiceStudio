@@ -55,6 +55,7 @@ underneath was never touched.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import os
 import re
@@ -63,12 +64,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 import zipfile
 
 from core.config import DATA_DIR
 from core import prefs
 from core.fs_retry import retry_on_lock
+from services import pinned_download
 from services.ffmpeg_utils import _binary_runs, _BINARY_OK, windows_tool_candidates as _windows_tool_candidates
 
 logger = logging.getLogger("omnivoice.media_tools")
@@ -93,8 +96,7 @@ _FFBIN_SHA256 = {
 
 _PYPI_YTDLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 
-_DOWNLOAD_TIMEOUT_S = 30  # per-read socket timeout; downloads stream in chunks
-_CHUNK = 256 * 1024
+_PYPI_TIMEOUT_S = 30
 
 #: tool → env keys honored by the resolution chain, in precedence order.
 _ENV_KEYS = {
@@ -119,6 +121,10 @@ _version_cache: dict[str, str] = {}
 def _set_op(op: str, **fields) -> None:
     with _lock:
         _ops[op].update(fields)
+
+
+def _progress(op: str) -> Callable[[float], None]:
+    return lambda fraction: _set_op(op, progress=fraction)
 
 
 def _op_snapshot() -> dict:
@@ -191,41 +197,6 @@ def _expected_bundle() -> tuple[str, str, int]:
         raise RuntimeError(f"no bundled media-engine build for platform '{key}'")
     sha, size = _FFBIN_SHA256[key]
     return _bundle_url(), sha, size
-
-
-# ── Download helper ─────────────────────────────────────────────────────────
-
-def _download(url: str, dest_path: str, expected_sha256: str,
-              expected_size: int | None, op: str) -> None:
-    """Stream *url* to *dest_path*, hashing on the fly; raise on mismatch.
-
-    Progress is reported into ``_ops[op]["progress"]``. urllib honors the
-    HTTP(S)_PROXY env vars, so restricted-network users' proxy settings apply.
-    """
-    import urllib.request
-
-    if not url.startswith("https://"):
-        raise ValueError("media-tools downloads must be https")
-    req = urllib.request.Request(url, headers={"User-Agent": "VoiceStudio"})
-    hasher = hashlib.sha256()
-    done = 0
-    with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
-        total = expected_size or int(resp.headers.get("Content-Length") or 0)
-        with open(dest_path, "wb") as f:
-            while True:
-                chunk = resp.read(_CHUNK)
-                if not chunk:
-                    break
-                f.write(chunk)
-                hasher.update(chunk)
-                done += len(chunk)
-                if total:
-                    _set_op(op, progress=min(done / total, 1.0))
-    digest = hasher.hexdigest()
-    if expected_size is not None and done != expected_size:
-        raise RuntimeError(f"download size mismatch: got {done}, expected {expected_size}")
-    if digest != expected_sha256:
-        raise RuntimeError("download checksum mismatch — refusing to install")
 
 
 # ── Bundled acquisition ─────────────────────────────────────────────────────
@@ -330,9 +301,11 @@ def _do_acquire() -> None:
     target = bundled_dir()
     os.makedirs(os.path.dirname(target), exist_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as tmp:
-        zip_path = os.path.join(tmp, "bundle.zip")
-        _download(url, zip_path, sha, size, op="acquire")
+    with pinned_download.unfinished_file(os.path.dirname(target), sha, size, ".zip") as archive, \
+            tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as tmp:
+        zip_path = str(archive)
+        pinned_download.download(url, zip_path, sha, size, _progress("acquire"),
+                                 mirrors=pinned_download.github_mirrors(url))
 
         # Extract only the two binaries, flattened by basename — layout-agnostic
         # and immune to zip-slip (we never honor archive paths).
@@ -581,6 +554,11 @@ def restore_bundled(tool: str) -> dict:
 
 # ── yt-dlp overlay ──────────────────────────────────────────────────────────
 
+# Which update may install and report, and a lock around the overlay folder.
+_ytdlp_run = {"id": 0}
+_ytdlp_swap = threading.Lock()
+
+
 def _ytdlp_overlay_dir() -> str:
     return os.path.join(media_tools_dir(), "ytdlp_overlay")
 
@@ -602,7 +580,7 @@ def _fetch_pypi_ytdlp() -> tuple[str, str, str]:
     import json
     import urllib.request
     req = urllib.request.Request(_PYPI_YTDLP_URL, headers={"User-Agent": "VoiceStudio"})
-    with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_S) as resp:
+    with urllib.request.urlopen(req, timeout=_PYPI_TIMEOUT_S) as resp:
         meta = json.load(resp)
     version = meta["info"]["version"]
     for artifact in meta.get("urls", []):
@@ -624,15 +602,21 @@ def update_ytdlp(wait: bool = False) -> dict:
         if _ops["ytdlp_update"]["state"] == "running":
             return dict(_ops["ytdlp_update"])
         _ops["ytdlp_update"].update(state="running", progress=0.0, error=None, version=None)
+        _ytdlp_run["id"] += 1
+        run = _ytdlp_run["id"]
 
     def _worker():
         try:
-            version = _do_update_ytdlp()
-            _set_op("ytdlp_update", state="done", progress=1.0, version=version)
+            version = _do_update_ytdlp(run)
+            result = {"state": "done", "progress": 1.0, "version": version}
             logger.info("media-tools: yt-dlp overlay updated to %s", version)
         except Exception as e:
             logger.warning("media-tools: yt-dlp update failed: %s", e)
-            _set_op("ytdlp_update", state="error", error=str(e)[:300])
+            result = {"state": "error", "error": str(e)[:300]}
+        with _lock:
+            # A restore ended this update; the state belongs to it or to a newer one.
+            if run == _ytdlp_run["id"]:
+                _ops["ytdlp_update"].update(result)
 
     if wait:
         _worker()
@@ -641,7 +625,7 @@ def update_ytdlp(wait: bool = False) -> dict:
     return _op_snapshot()["ytdlp_update"]
 
 
-def _do_update_ytdlp() -> str:
+def _do_update_ytdlp(run: int) -> str:
     version, url, sha = _fetch_pypi_ytdlp()
 
     # Record the locked ("tested") version once, before the first overlay
@@ -655,7 +639,7 @@ def _do_update_ytdlp() -> str:
     os.makedirs(media_tools_dir(), exist_ok=True)
     with tempfile.TemporaryDirectory(dir=media_tools_dir()) as tmp:
         whl = os.path.join(tmp, "yt_dlp.whl")
-        _download(url, whl, sha, None, op="ytdlp_update")
+        pinned_download.download(url, whl, sha, None, _progress("ytdlp_update"))
         staged = os.path.join(tmp, "staged")
         with zipfile.ZipFile(whl) as zf:
             for member in zf.infolist():
@@ -668,7 +652,10 @@ def _do_update_ytdlp() -> str:
         got = _read_ytdlp_version(os.path.join(staged, "yt_dlp"))
         if not got:
             raise RuntimeError("downloaded wheel has no readable yt_dlp version")
-        _install_staged_directory(staged, overlay)
+        with _ytdlp_swap:
+            if run != _ytdlp_run["id"]:
+                raise RuntimeError("the tested version was restored during this update")
+            _install_staged_directory(staged, overlay)
     return version
 
 
@@ -724,7 +711,16 @@ def restore_ytdlp() -> dict:
     """Delete the overlay — the locked, tested yt-dlp underneath takes over on
     next start. Always safe: the locked install was never modified."""
     overlay = _ytdlp_overlay_dir()
-    if _tool_path_exists(overlay):
-        _retry_tool_filesystem(lambda: shutil.rmtree(overlay))
-    _set_op("ytdlp_update", state="idle", progress=0.0, error=None, version=None)
+    with _ytdlp_swap:
+        with _lock:
+            _ytdlp_run["id"] += 1  # an update still running may no longer install
+            if _ops["ytdlp_update"]["state"] == "running":
+                # Nor report: its state ends here, even if the restore fails below.
+                _ops["ytdlp_update"].update(state="idle", progress=0.0, error=None, version=None)
+        if _tool_path_exists(overlay):
+            _retry_tool_filesystem(lambda: shutil.rmtree(overlay))
+    # Not over a newer update that started meanwhile.
+    with _lock:
+        if _ops["ytdlp_update"]["state"] != "running":
+            _ops["ytdlp_update"].update(state="idle", progress=0.0, error=None, version=None)
     return _ytdlp_status()

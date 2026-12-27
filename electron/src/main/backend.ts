@@ -1969,7 +1969,7 @@ export class BackendSupervisor extends EventEmitter<{
             this.child = child;
             this.setupProgress.restartStallClock();
             let stallError: Error | undefined;
-            // uv waits 900 s on a silent socket; stop it sooner so the retry can start (#3950).
+            // uv's own retries did not help, or the user raised its timeout: start over (#3950).
             const stallWatch = setInterval(() => {
               const snapshot = this.setupProgress.snapshot();
               if (stallError || !downloadStallExceeded(snapshot)) return;
@@ -2027,14 +2027,20 @@ export class BackendSupervisor extends EventEmitter<{
           log: (line) => {
             if (gen === this.generation) this.pushLog('out', line);
           },
-          transfer: (name, received, total) => {
+          transfer: (name, received, total, host) => {
             if (gen !== this.generation) return;
-            this.setupProgress.observeTransfer(name, received, total);
+            this.setupProgress.observeTransfer(name, received, total, undefined, host);
             this.emitStatus();
           },
-          pypiHost: (host) => {
+          pypiHost: (host, torchHost) => {
             if (gen !== this.generation) return;
-            void runtimeDownloadHosts(backendRoot(), process.platform, process.arch, host)
+            void runtimeDownloadHosts(
+              backendRoot(),
+              process.platform,
+              process.arch,
+              host,
+              torchHost,
+            )
               .then((hosts) => this.setupProgress.setDownloadHosts(hosts))
               .catch(() => undefined);
           },

@@ -1,7 +1,7 @@
 """Checksummed, user-triggered installer for the native audio.cpp runtime."""
 from __future__ import annotations
 
-import hashlib
+import http.client
 import logging
 import os
 from pathlib import Path
@@ -11,16 +11,18 @@ import subprocess
 import tarfile
 import tempfile
 import threading
-import urllib.request
+import time
 import zipfile
 
 from core.fs_retry import retry_on_lock
 from engines.audiocpp import bootstrap
+from services import pinned_download
 
 logger = logging.getLogger("omnivoice.audiocpp.install")
-_CHUNK = 256 * 1024
 _lock = threading.Lock()
-_job = {"state": "idle", "progress": 0.0, "error": None}
+_job = {"state": "idle", "progress": 0.0, "error": None, "cancelling": False}
+#: Set while the finished runtime is put in place: too late to cancel.
+_publishing = False
 
 from core import activity as _activity  # noqa: E402
 
@@ -48,15 +50,69 @@ def _runtime_paths() -> tuple[Path | None, Path | None]:
     return server, cli
 
 
-class RuntimeSelfCheckError(RuntimeError):
+class RuntimeInstallError(RuntimeError):
+    """An install failure whose message is written for the user."""
+
+
+class _Cancelled(Exception):
+    """The user cancelled this install. Nothing in use was changed."""
+
+
+def _stop_if_cancelled() -> None:
+    if _job["cancelling"]:
+        raise _Cancelled
+
+
+def _downloaded(fraction: float) -> None:
+    _stop_if_cancelled()
+    _update(progress=min(fraction, 0.9))
+
+
+class RuntimeSelfCheckError(RuntimeInstallError):
     """The downloaded runtime cannot start on this host."""
 
 
 _OLD_SYSTEM_LIBRARY = re.compile(rb"version `((?:GLIBC|GLIBCXX|CXXABI)_[0-9.]+)' not found")
 
 
+_NO_SYSTEM_LIBRARY = re.compile(rb"error while loading shared libraries: ([\w.+-]+): cannot open")
+#: Windows' own exit codes, as subprocess reports them.
+_DLL_NOT_FOUND = 0xC0000135
+_ILLEGAL_INSTRUCTION = (0xC000001D, -4)
+
+
+def _run_probe(server: Path) -> subprocess.CompletedProcess:
+    """List the devices with the new binary. The first start can take many
+    seconds while the system scans it, so a cancel ends it early."""
+    command = [str(server), "--list-devices"]
+    process = subprocess.Popen(  # nosec B603 -- checksummed fixed release binary
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + bootstrap.PROBE_SECONDS
+    try:
+        while True:
+            try:
+                out, err = process.communicate(timeout=0.25)
+                return subprocess.CompletedProcess(command, process.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                _stop_if_cancelled()
+                if time.monotonic() > deadline:
+                    raise
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
 def _probe_failure(probe: subprocess.CompletedProcess) -> str:
-    """Why the device probe failed, naming an outdated system library (#4607)."""
+    """Why the device probe failed, naming a missing (or outdated, #4607)
+    system library or a processor the runtime is not built for."""
+    if probe.returncode == _DLL_NOT_FOUND:
+        return "a Windows system library the runtime needs is missing"
+    if probe.returncode in _ILLEGAL_INSTRUCTION:
+        return "the runtime needs a newer processor"
+    absent = _NO_SYSTEM_LIBRARY.search(probe.stderr or b"")
+    if absent:
+        return f"the system library {absent.group(1).decode('ascii')} is missing"
     missing = _OLD_SYSTEM_LIBRARY.search(probe.stderr or b"")
     if missing:
         # Only the version token: the rest of the line holds local paths.
@@ -89,23 +145,25 @@ def status() -> dict:
 
 
 def _download(url: str, destination: Path, digest: str, expected_size: int) -> None:
-    if not url.startswith("https://github.com/"):
-        raise ValueError("audio.cpp downloads require the pinned GitHub release")
-    request = urllib.request.Request(url, headers={"User-Agent": "VoiceStudio"})
-    hasher = hashlib.sha256()
-    received = 0
-    with urllib.request.urlopen(request, timeout=30) as response, destination.open("wb") as out:
-        total = expected_size or int(response.headers.get("Content-Length") or 0)
-        while chunk := response.read(_CHUNK):
-            out.write(chunk)
-            hasher.update(chunk)
-            received += len(chunk)
-            if total:
-                _update(progress=min(received / total, 0.9))
-    if received != expected_size:
-        raise RuntimeError("The audio.cpp runtime download size did not match the release")
-    if hasher.hexdigest() != digest:
-        raise RuntimeError("The audio.cpp runtime checksum did not match the release")
+    try:
+        pinned_download.download(
+            url, str(destination), digest, expected_size,
+            _downloaded,
+            mirrors=pinned_download.github_mirrors(url),
+            checkpoint=_stop_if_cancelled,
+        )
+    except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+        _stop_if_cancelled()
+        if pinned_download.disk_is_full(exc):
+            raise RuntimeInstallError(
+                "The disk is full. Free some space, then install the audio.cpp runtime again."
+            ) from exc
+        if isinstance(exc, (PermissionError, FileNotFoundError)):
+            raise  # the file on this computer; network errors arrive as URLError
+        raise RuntimeInstallError(
+            "The audio.cpp runtime could not be downloaded from github.com or gh-proxy.com. "
+            "Check your internet connection, VPN or firewall, then try again."
+        ) from exc
 
 
 def _safe_destination(root: Path, name: str) -> Path:
@@ -121,6 +179,7 @@ def _extract(archive: Path, destination: Path) -> None:
     if archive.suffix.lower() == ".zip":
         with zipfile.ZipFile(archive) as bundle:
             for member in bundle.infolist():
+                _stop_if_cancelled()
                 target = _safe_destination(root, member.filename)
                 if member.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
@@ -131,6 +190,7 @@ def _extract(archive: Path, destination: Path) -> None:
         return
     with tarfile.open(archive, "r:*") as bundle:
         for member in bundle.getmembers():
+            _stop_if_cancelled()
             target = _safe_destination(root, member.name)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
@@ -160,11 +220,12 @@ def _install() -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     # A scanner may still hold the probed binary when the context exits; a
     # leftover temp folder must not turn a finished install into an error.
-    with tempfile.TemporaryDirectory(
+    with pinned_download.unfinished_file(
+        target.parent, digest, expected_size, Path(filename).suffix
+    ) as archive, tempfile.TemporaryDirectory(
         prefix="audiocpp-install-", dir=target.parent, ignore_cleanup_errors=True
     ) as temp:
         temp_path = Path(temp)
-        archive = temp_path / filename
         _download(url, archive, digest, expected_size)
         extracted = temp_path / "extracted"
         _extract(archive, extracted)
@@ -182,17 +243,13 @@ def _install() -> None:
         for executable in (prepared / bootstrap.binary_name(), prepared / cli_name):
             executable.chmod(0o700)
         try:
-            probe = subprocess.run(  # nosec B603 -- checksummed fixed release binary
-                [str(prepared / bootstrap.binary_name()), "--list-devices"],
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
+            probe = _run_probe(prepared / bootstrap.binary_name())
             failure = None if probe.returncode == 0 else _probe_failure(probe)
         except subprocess.TimeoutExpired:
             failure = "device check timed out"
         except OSError as exc:
             failure = f"device check could not start: {type(exc).__name__}"
+        _stop_if_cancelled()
         if failure:
             # Raised before anything is published: a runtime already in use
             # (including an earlier pin) stays in place and keeps working.
@@ -202,6 +259,10 @@ def _install() -> None:
                 "replaced; any audio.cpp runtime already installed stays in "
                 "use. See docs/engines/audio-cpp.md."
             )
+        global _publishing
+        with _lock:
+            _stop_if_cancelled()
+            _publishing = True
         # Windows antivirus scans the binary the device probe just ran and
         # holds it for a moment, so publishing the folder at once failed with
         # WinError 5 (#2685). Wait that lock out instead of failing the install.
@@ -217,24 +278,29 @@ def start_install(*, wait: bool = False) -> dict:
         return {"status": "already_installed", **current}
     if not current["supported"]:
         raise RuntimeError("No audio.cpp runtime is published for this platform")
+    global _publishing
     with _lock:
         running = _job["state"] == "running"
         if not running:
-            _job.update(state="running", progress=0.0, error=None)
+            _job.update(state="running", progress=0.0, error=None, cancelling=False)
+            _publishing = False
     if running:
         return {"status": "already_running", **status()}
 
     def worker() -> None:
         try:
             _install()
-            _update(state="done", progress=1.0, error=None)
-        except RuntimeSelfCheckError as exc:
-            logger.error("audio.cpp runtime self-check failed: %s", exc)
-            _update(state="error", error=str(exc))
+            _update(state="done", progress=1.0, error=None, cancelling=False)
+        except _Cancelled:
+            logger.info("audio.cpp runtime installation cancelled")
+            _update(state="cancelled", progress=0.0, error=None, cancelling=False)
+        except RuntimeInstallError as exc:
+            logger.error("audio.cpp runtime installation failed: %s", exc)
+            _update(state="error", error=str(exc), cancelling=False)
         except Exception:
             logger.exception("audio.cpp runtime installation failed")
             _update(
-                state="error",
+                state="error", cancelling=False,
                 error="The audio.cpp runtime could not be installed. Check the backend log.",
             )
 
@@ -245,5 +311,14 @@ def start_install(*, wait: bool = False) -> dict:
     return {"status": "started", **status()}
 
 
+def cancel_install() -> dict:
+    """Stop a running install. A runtime already in use stays as it is."""
+    with _lock:
+        if _job["state"] != "running" or _publishing:
+            return {"status": "not_running"}
+        _job["cancelling"] = True
+    return {"status": "cancelling"}
+
+
 def reset_job_for_tests() -> None:
-    _update(state="idle", progress=0.0, error=None)
+    _update(state="idle", progress=0.0, error=None, cancelling=False)

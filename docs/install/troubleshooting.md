@@ -82,9 +82,13 @@ The runtime folder is on a drive mounted with `noexec`. Choose a folder on anoth
 
 ### `RUNTIME_DOWNLOAD_STALLED`
 
-A runtime download received no data for a long time. The multi-connection pre-download of large wheels moves to the other PyPI source (the regional mirror or files.pythonhosted.org, when the download region allows one) if a wheel arrives at under 50 KB/s for 60 seconds, and gives up and leaves the rest to uv when the last source is that slow too or sends nothing for 60 seconds; which then downloads them (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and resumes large multi-connection downloads, including the separate PyTorch download for CPU, ROCm and older NVIDIA (cu126) setups; other partial downloads start again. Try another network, turn off your VPN or choose another download region.
+A runtime download received no data for a long time. The multi-connection pre-download of large wheels moves to the other source (the regional mirror, or PyPI's or PyTorch's own server, when the download region allows one) if a wheel arrives at under 50 KB/s for 60 seconds or the server refuses every connection, and stays with the fastest source when every source is that slow, because the line itself is. It gives up only when that source falls under 4 KB/s for 60 seconds or sends nothing for 60 seconds; uv then downloads the rest (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and continues large multi-connection downloads where they stopped, including the separate PyTorch download for CPU, ROCm and older NVIDIA (cu126) setups; other partial downloads start again. Try another network, turn off your VPN or choose another download region.
 
-Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too, the install fails with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped.
+Engine source code comes from GitHub. If GitHub is blocked or very slow, the install fetches the same files through `gh-proxy.com` and checks every file against a fixed fingerprint before using them. Python packages come from PyPI, or from the mirror you set, and PyTorch from its own server. If those cannot be reached, the install uses a fixed package list from `mirrors.aliyun.com` instead, with every file checked against its fingerprint. Every engine with an Install button has a list for the systems it supports on Windows x64, Linux x64 and Apple Silicon Macs. Not covered: engines that install AMD ROCm PyTorch, Linux ARM64, and dots.tts on a Mac (it needs a compiler). The list is skipped when you set another package index than that mirror, when the engine's existing environment uses another Python version, or when you linked the engine to a Python environment of your own.
+
+**Cancel** next to a running engine install stops it. Finished downloads are kept, so installing again continues from them. **Delete** removes the engine's own files; downloaded packages stay in the shared package cache, which other engines use too. A repair that is built beside a working engine starts over after a cancel. An engine that worked before a repair stays usable if you cancel before its packages change.
+
+Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too and there is no other source, a connection that delivers nothing ends with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped. A connection that is only slow is never given up on: after every source was tried, the install goes on with the best one as long as it delivers 1 KB/s, and a download that keeps moving may take longer than an hour.
 
 Cancel and Restart on CPU interrupt the automatic retry countdown immediately;
 finished downloads remain cached. Runtime probes also drain verbose diagnostic
@@ -133,6 +137,10 @@ The Microsoft Store version sees a redirected copy of `AppData`, which can cause
 This computer cannot run the local engine, or this is the wrong download for it. See the [macOS guide](macos.md), or connect to an engine on another computer.
 
 ### `SOURCE_ENV_INCOMPLETE`
+
+If setup stopped at a download, run it again: finished downloads are kept, and
+where PyPI, PyTorch or GitHub is blocked it goes on from mirrors with the same
+files ([details](linux.md#restricted-networks-china--russia)).
 
 This source checkout's `.venv` is missing or incomplete. Run `bun run setup:api` in the checkout, let it finish without errors, then press Retry. If it stops with an error, that error is the cause: include its last lines in a report. `bun run dev`, `bun run dev:desktop`, `bun run desktop` and `bun run desktop-prod` prepare a fresh local environment. They skip Python setup for a saved remote backend or selected interpreter. With automatic PyTorch selection, they also leave an installed ROCm environment in place. `bun run start` skips setup.
 
@@ -611,7 +619,7 @@ Russia, sometimes on corporate proxies.
 
 **Fix:** see [linux.md#restricted-networks-china--russia](linux.md#restricted-networks-china--russia)
 (same env vars work on macOS and Windows — `UV_PYTHON_INSTALL_MIRROR`,
-`UV_HTTP_TIMEOUT=900`, `UV_HTTP_RETRIES=5`, `UV_PYTHON_PREFERENCE=only-system`).
+`UV_HTTP_TIMEOUT=60`, `UV_HTTP_RETRIES=5`, `UV_PYTHON_PREFERENCE=only-system`).
 
 **Linked issues:**
 [#57](https://github.com/debpalash/VoiceStudio/issues/57),
@@ -792,8 +800,11 @@ won't launch.
 build (`torch` + `torchaudio`) from PyTorch's own index. That CUDA wheel is
 large (~2.5 GB), so a flaky or restricted network drops it partway. This is a
 download/network problem, **not** a bug in VoiceStudio. The install fetches the
-exact URLs pinned in `uv.lock`, so neither a PyPI mirror (`UV_DEFAULT_INDEX`)
-nor the **China** download region redirects it: PyTorch's index has no mirror.
+exact files pinned in `uv.lock`, so a PyPI mirror setting (`UV_DEFAULT_INDEX`)
+does not redirect it. Setup has its own second source: with **Auto-detect**, it
+moves to the Aliyun mirror (`mirrors.aliyun.com`) when PyTorch's server is
+blocked, very slow or clearly slower; **China** starts there. Every file is
+still checked against its pinned hash.
 
 **Fix, in order:**
 
@@ -933,7 +944,7 @@ order:
 - **Region mirror** — if `huggingface.co` is slow/blocked where you are,
   VoiceStudio normally handles this automatically: with no endpoint explicitly
   configured (including with the China region selected) it probes both the official endpoint and the `hf-mirror.com`
-  community mirror and downloads from whichever works (downloads are
+  community mirror and downloads from whichever works. If neither does, many models come from `modelscope.cn` instead (downloads are
   checksum-verified either way; see
   [downloading-models.md](../downloading-models.md)). To check or re-test the
   automatic pick, use **Settings → Models → Hugging Face mirror → Test
@@ -1437,15 +1448,15 @@ fail:
 3. **In China, keep Auto-detect or pick the China download region** under
    **Options** on the setup screen. Auto-detect uses the Aliyun mirror when a quick speed check
    finds it faster; China always uses it. Packaged setup then downloads the PyPI wheels pinned in `uv.lock` from the Aliyun
-   PyPI mirror (`mirrors.aliyun.com`). PyTorch wheels still come from
-   `download-r2.pytorch.org`.
+   PyPI mirror (`mirrors.aliyun.com`), and the CPU and CUDA PyTorch wheels from
+   the same host. Linux ROCm wheels still come from `download.pytorch.org`.
 4. **Use a VPN or proxy for the dependency install.** The install downloads
    the exact wheel URLs pinned in `uv.lock`, so a PyPI mirror setting
    (`UV_DEFAULT_INDEX`, `UV_INDEX_URL`) does **not** redirect it. Packaged
    setup uses your system proxy, or `HTTPS_PROXY` when it is set. See
    [First-run setup is slow or stalls on a download](#first-run-setup-is-slow-or-stalls-on-a-download).
 5. The bootstrap already raises the network budget for you
-   (`UV_HTTP_TIMEOUT=900`, `UV_HTTP_CONNECT_TIMEOUT=30`, `UV_HTTP_RETRIES=5`);
+   (`UV_HTTP_TIMEOUT=60`, `UV_HTTP_CONNECT_TIMEOUT=30`, `UV_HTTP_RETRIES=5`);
    you can raise them further in the environment if a mirror is very slow.
 
 **Linked issues:** [#130](https://github.com/debpalash/VoiceStudio/issues/130), [#60](https://github.com/debpalash/VoiceStudio/issues/60), [#57](https://github.com/debpalash/VoiceStudio/issues/57)
@@ -1536,12 +1547,14 @@ against the hash pinned in `uv.lock`. The setup log names the mirror. With
 mirror at the same time (one request each, 6-second limit, no retries) and
 uses the mirror only when it answers and is clearly faster. Any doubt keeps
 `files.pythonhosted.org`; the setup log line `PyPI speed check: ...` shows the
-result. **Global** never runs the check; **China** always uses the mirror. If the
+result. On Windows and Linux the same check runs separately for PyTorch's
+server (`PyTorch speed check: ...`), because one can be blocked while the other
+is fine. **Global** never runs the checks; **China** always uses the mirror. If the
 mirror fails, setup retries once from `files.pythonhosted.org` and keeps every
 file that finished. In **Auto-detect**, a later DNS, connection or temporary server
-failure for a pinned PyPI file also tries the Aliyun mirror once. This covers
+failure for a pinned PyPI or PyTorch file also tries the Aliyun mirror once. This covers
 small source archives as well as wheels; their locked hashes are unchanged.
-The fallback only applies when the failed URL identifies PyPI, and does not
+The fallback only applies when the failed URL identifies PyPI or PyTorch, and does not
 change an explicit **Global** choice or retry authentication/integrity errors
 through another host. If both hosts fail, fix the network/DNS problem and press
 **Retry**. Failure reports name the URL's failed host instead of a previously
@@ -1610,11 +1623,12 @@ the check reports that it is unavailable instead of testing an unrelated host.
 The existing Auto region speed check only compares PyPI and its regional mirror;
 it does not choose a mirror for PyTorch's own servers.
 
-Setup defaults to `UV_HTTP_TIMEOUT=900` (15 minutes),
+Setup defaults to `UV_HTTP_TIMEOUT=60` (seconds without any data),
 `UV_HTTP_CONNECT_TIMEOUT=30`, and `UV_HTTP_RETRIES=5` for uv commands, including
 sync retries and fallbacks. Explicit environment overrides are preserved.
-The five-minute support prompt is independent of these timeouts. A large file
-may take longer than 15 minutes in total while continuing to make progress.
+The five-minute support prompt is independent of these timeouts. The timeout
+counts silence, not total time: a slow download that keeps moving is never cut
+off, and a dead connection is retried after a minute.
 
 If the error chain ends with `cannot decrypt peer's message`, the package
 connection failed while reading encrypted data. The preceding cache-write error
