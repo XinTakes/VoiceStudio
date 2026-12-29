@@ -1,3 +1,4 @@
+import type { QueryClient } from '@tanstack/react-query';
 /** Additive legal projection of the existing /models catalogue. */
 export interface ModelLicenseVariant {
   id: string;
@@ -143,6 +144,55 @@ export function openModelLicenceDialog(licence: ModelLicenceRequirement[]): void
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(MODEL_LICENCE_REQUIRED_EVENT, { detail: licence }));
   }
+}
+
+/** The licences still to accept before these models can be used, each once. */
+export function pendingModelLicences(
+  models: readonly {
+    license_acceptance?: ModelLicenceAcceptance;
+    license_dependencies?: ModelLicenceAcceptance[];
+  }[],
+): ModelLicenceRequirement[] {
+  const pending = new Map<string, ModelLicenceRequirement>();
+  for (const model of models)
+    for (const licence of [model.license_acceptance, ...(model.license_dependencies ?? [])])
+      if (licence?.required && !licence.accepted) pending.set(licence.repo_id, licence);
+  return [...pending.values()];
+}
+
+export const MODEL_LICENCE_ASK_EVENT = 'ov:model-licence-ask';
+export interface ModelLicenceAsk {
+  models: ModelLicenceRequirement[];
+  answer: (accepted: boolean) => void;
+}
+
+/**
+ * Show the licences in the app-level dialog and wait for the answer: true once
+ * all are accepted, false when it is closed. True as well when no dialog is
+ * there to ask: using the model still asks then.
+ */
+export function askModelLicences(models: ModelLicenceRequirement[]): Promise<boolean> {
+  if (!models.length || typeof window === 'undefined') return Promise.resolve(true);
+  return new Promise((answer) => {
+    const event = new CustomEvent<ModelLicenceAsk>(MODEL_LICENCE_ASK_EVENT, {
+      detail: { models, answer },
+      cancelable: true,
+    });
+    // The dialog takes the question by cancelling the event.
+    if (window.dispatchEvent(event)) answer(true);
+  });
+}
+
+/** Ask for the licences these downloads need, as far as the loaded catalogue knows them. */
+export function askBeforeDownload(client: QueryClient, repos: readonly string[]) {
+  const catalogue = client.getQueryData<{
+    models: ({ repo_id: string } & Parameters<typeof pendingModelLicences>[0][number])[];
+  }>(['model-catalogue']);
+  return askModelLicences(
+    pendingModelLicences(
+      (catalogue?.models ?? []).filter((model) => repos.includes(model.repo_id)),
+    ),
+  );
 }
 
 export interface ModelReviewDocument {

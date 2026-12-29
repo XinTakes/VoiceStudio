@@ -30,6 +30,7 @@ import { mkdir, open, readFile, readdir, rm, stat, statfs, writeFile } from 'nod
 import { get as httpsGet } from 'node:https';
 import type { IncomingMessage } from 'node:http';
 import { join } from 'node:path';
+import { getCACertificates } from 'node:tls';
 import { pathToFileURL } from 'node:url';
 import { ProxyAgent } from 'proxy-agent';
 import { setupProxyForUrl } from './runtime-download';
@@ -38,6 +39,8 @@ import { FILE_RENAME, renameWithRetry } from './rename-retry';
 
 /** Wheels smaller than this gain little from extra connections; uv fetches them. */
 export const PREFETCH_MIN_BYTES = 64 * 1024 ** 2;
+/** The limit once uv lost a download: it starts a cut file over, the prefetch goes on. */
+export const PREFETCH_RETRY_MIN_BYTES = 1024 ** 2;
 export const PREFETCH_CHUNK_BYTES = 8 * 1024 ** 2;
 export const DEFAULT_PREFETCH_CONNECTIONS = 8;
 const MAX_PREFETCH_CONNECTIONS = 16;
@@ -114,6 +117,13 @@ export interface WheelHost {
   arch: string;
   /** CPython minor version, e.g. 11 for 3.11. */
   pythonMinor: number;
+  /** The macOS version, e.g. 15.5, where it is known. */
+  macVersion?: string;
+}
+
+/** This Mac's version, or undefined elsewhere and outside Electron. */
+export function hostMacVersion(): string | undefined {
+  return process.platform === 'darwin' ? process.getSystemVersion?.() : undefined;
 }
 
 function normalizeName(name: string): string {
@@ -191,11 +201,90 @@ export function wheelMatchesHost(filename: string, host: WheelHost): boolean {
   return abiOk && pythonOk && platformTags!.some((tag) => platformTagMatches(tag, host));
 }
 
+/** How well a wheel's Python and ABI tags fit, best first, in uv's order. */
+function pythonFit(filename: string, pythonMinor: number): number {
+  const [pythonTags, abiTags] = filename
+    .replace(/\.whl$/, '')
+    .split('-')
+    .slice(-3)
+    .map((part) => part.split('.'));
+  const cp = `cp3${pythonMinor}`;
+  if (pythonTags!.includes(cp)) {
+    if (abiTags!.includes(cp)) return 1000;
+    return abiTags!.includes('abi3') ? 999 : 998;
+  }
+  const stable = pythonTags!
+    .map((tag) => Number(/^cp3(\d+)$/.exec(tag)?.[1] ?? 0))
+    .filter((minor) => minor <= pythonMinor);
+  if (abiTags!.includes('abi3') && Math.max(...stable) > 0) return 100 + Math.max(...stable);
+  return pythonTags!.includes(`py3${pythonMinor}`) ? 2 : 1;
+}
+
+/** The newest macOS level of a wheel this Mac runs (arm64 before universal2), or null. */
+function macFit(filename: string, macVersion: string): number | null {
+  const [hostMajor = 0, hostMinor = 0] = macVersion.split('.').map(Number);
+  const fits = filename
+    .replace(/\.whl$/, '')
+    .split('-')
+    .at(-1)!
+    .split('.')
+    .map((tag) => /^macosx_(\d+)_(\d+)_(arm64|universal2)$/.exec(tag))
+    .filter((match) => match !== null)
+    .map((match) => ({
+      major: Number(match[1]),
+      minor: Number(match[2]),
+      arm: match[3] === 'arm64',
+    }))
+    .filter(({ major, minor }) => major < hostMajor || (major === hostMajor && minor <= hostMinor))
+    .map(({ major, minor, arm }) => major * 1000 + minor * 2 + (arm ? 1 : 0));
+  return fits.length ? Math.max(...fits) : null;
+}
+
+/** The optional build number of a wheel (`torch-2.10.0-2-cp311-…`); none sorts first. */
+function buildNumber(filename: string): number {
+  const parts = filename.replace(/\.whl$/, '').split('-');
+  return parts.length === 6 ? Number.parseInt(parts[2]!, 10) : -1;
+}
+
 /**
- * The large wheels uv is about to download. A distribution qualifies only when
- * exactly one of its locked wheels fits this host: an ambiguous choice (two
- * manylinux levels, say) is uv's to make, and a wrong guess would download
- * the same package twice.
+ * The wheel uv installs out of several that fit this host: the closest Python
+ * tag, then the newest macOS level, then the highest build number. Null where
+ * that cannot be told (two manylinux levels depend on the C library).
+ */
+export function chooseWheel(
+  candidates: readonly LockedWheel[],
+  host: WheelHost,
+): LockedWheel | null {
+  const platform = (wheel: LockedWheel) =>
+    wheel.filename
+      .replace(/\.whl$/, '')
+      .split('-')
+      .at(-1)!;
+  const best = <T extends LockedWheel>(wheels: T[], rank: (wheel: T) => number) => {
+    const top = Math.max(...wheels.map(rank));
+    return wheels.filter((wheel) => rank(wheel) === top);
+  };
+  let left = [...candidates];
+  const { macVersion } = host;
+  const byLevel = host.platform === 'darwin' && macVersion !== undefined;
+  // `any` wheels carry no macOS level and always run.
+  const level = (wheel: LockedWheel) =>
+    platform(wheel) === 'any' ? 0 : (macFit(wheel.filename, macVersion!) ?? -1);
+  if (byLevel) left = left.filter((wheel) => level(wheel) >= 0);
+  // Before ranking: the best Python tag may be on a level this computer cannot run.
+  else if (new Set(left.map(platform)).size > 1) return null;
+  if (!left.length) return null;
+  left = best(left, (wheel) => pythonFit(wheel.filename, host.pythonMinor));
+  if (byLevel) left = best(left, level);
+  if (new Set(left.map(platform)).size > 1) return null;
+  left = best(left, (wheel) => buildNumber(wheel.filename));
+  return left.length === 1 ? left[0]! : null;
+}
+
+/**
+ * The large wheels uv is about to download, each the file uv itself would
+ * choose. A distribution whose choice cannot be told is left to uv: a wrong
+ * guess would download the same package twice.
  */
 export function planWheelPrefetch(
   lockText: string,
@@ -218,8 +307,8 @@ export function planWheelPrefetch(
         wheelMatchesHost(wheel.filename, resolvedHost),
     );
     // An unknown size (0) is measured before downloading.
-    const [only] = candidates;
-    if (candidates.length === 1 && (only!.size === 0 || only!.size >= minBytes)) plan.push(only!);
+    const wheel = chooseWheel(candidates, resolvedHost);
+    if (wheel && (wheel.size === 0 || wheel.size >= minBytes)) plan.push(wheel);
   }
   return plan;
 }
@@ -268,13 +357,62 @@ function isCertificateError(error: unknown): boolean {
   );
 }
 
-/** HTTPS range requests through the same proxy settings uv receives. */
+/** An issuer the built-in list does not know: a company proxy or antivirus brings its own. */
+function isUnknownIssuer(error: unknown): boolean {
+  const code = String((error as { code?: unknown } | null)?.code ?? '');
+  return /^(?:UNABLE_TO_|SELF_SIGNED_CERT|DEPTH_ZERO_SELF_SIGNED)/.test(code);
+}
+
+/** The built-in issuers and the ones this computer trusts; undefined when it adds none. */
+function computerCertificates(): string[] | undefined {
+  try {
+    const system = getCACertificates('system');
+    return system.length ? [...getCACertificates('default'), ...system] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * HTTPS range requests through the same proxy settings uv receives. Like uv
+ * (`withSystemCertificates`), a server with an unknown issuer is asked once more
+ * trusting what this computer trusts, unless the user turned that off for uv.
+ */
 export function httpsRangeTransport(
   env: NodeJS.ProcessEnv,
   request: typeof httpsGet = httpsGet,
+  systemCertificates: () => string[] | undefined = computerCertificates,
 ): { transport: RangeTransport; probeSize: SizeProbe; close: () => void } {
-  const agent = new ProxyAgent({ getProxyForUrl: (target) => setupProxyForUrl(target, env) });
-  const ranged = (
+  const proxied = (ca?: string[]) =>
+    new ProxyAgent({
+      getProxyForUrl: (target) => setupProxyForUrl(target, env),
+      ...(ca && { ca }), // for a proxy that is itself reached over HTTPS
+    });
+  let agent = proxied();
+  const agents = [agent];
+  let ca: string[] | undefined;
+  // Setup hands over download settings only, so the user's own choice is in process.env.
+  const setting = (name: string) => env[name] ?? process.env[name];
+  let looked = /^(?:0|false|no|off)$/i.test(
+    setting('UV_SYSTEM_CERTS') ?? setting('UV_NATIVE_TLS') ?? '',
+  );
+  const ranged = async (...call: Parameters<typeof rangedOnce>): ReturnType<typeof rangedOnce> => {
+    const before = ca;
+    try {
+      return await rangedOnce(...call);
+    } catch (error) {
+      if (!isUnknownIssuer(error)) throw error;
+      if (!looked) {
+        looked = true;
+        ca = systemCertificates();
+        if (ca) agents.push((agent = proxied(ca)));
+      }
+      // Another connection may have looked them up while this one was failing.
+      if (ca === before) throw error;
+      return rangedOnce(...call);
+    }
+  };
+  const rangedOnce = (
     url: string,
     start: number,
     end: number,
@@ -295,6 +433,7 @@ export function httpsRangeTransport(
           {
             agent,
             signal,
+            ...(ca && { ca }),
             // Some mirrors (mirrors.aliyun.com) refuse requests without a User-Agent.
             headers: { Range: `bytes=${start}-${end}`, 'User-Agent': 'VoiceStudio-setup' },
           },
@@ -348,13 +487,13 @@ export function httpsRangeTransport(
       body.resume();
       return total;
     },
-    close: () => agent.destroy(),
+    close: () => agents.forEach((used) => used.destroy()),
   };
 }
 
 interface PartState {
   url: string;
-  sha256: string;
+  sha256: string | null;
   size: number;
   chunkBytes: number;
   done: number[];
@@ -406,7 +545,8 @@ async function writeFully(handle: FileHandle, buffer: Buffer, position: number):
 export interface SegmentedDownloadOptions {
   /** Candidate URLs for the same file, tried in order (a mirror, then the origin). */
   urls: readonly string[];
-  sha256: string;
+  /** Null when the caller has no hash and whatever reads the file checks it. */
+  sha256: string | null;
   size: number;
   connections: number;
   transport: RangeTransport;
@@ -734,7 +874,7 @@ export async function downloadSegmented(
   }
   report(true);
   signal.throwIfAborted();
-  if ((await fileSha256(part)) !== sha256) {
+  if (sha256 !== null && (await fileSha256(part)) !== sha256) {
     await rm(part, { force: true });
     await rm(statePath, { force: true });
     throw new Error('The downloaded file does not match the hash pinned for it');
@@ -764,6 +904,8 @@ export interface PrefetchOptions {
   torchFallbackMirror?: string | null;
   /** Leave wheels below this to uv (default {@link PREFETCH_MIN_BYTES}). */
   minBytes?: number;
+  /** The lock these wheels come from: files of its other wheels are kept too. */
+  lockText?: string;
   /** Free space the rest of the install still needs after the prefetch. */
   reserveBytes?: number;
   log?: (line: string) => void;
@@ -876,7 +1018,8 @@ export async function prefetchWheels(
   // Leftovers from a lock this install no longer uses only take space.
   const keep = new Set(wheels.map(folder));
   for (const entry of await readdir(options.dir).catch(() => [] as string[])) {
-    if (!keep.has(entry)) await rm(join(options.dir, entry), { recursive: true, force: true });
+    if (!keep.has(entry) && !options.lockText?.includes(`"sha256:${entry}`))
+      await rm(join(options.dir, entry), { recursive: true, force: true });
   }
   // Finished wheels already occupy disk space. Verify and reuse them before
   // budgeting new transfers, or a low-space retry downloads them again via uv.

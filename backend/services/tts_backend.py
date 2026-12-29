@@ -3027,6 +3027,13 @@ class KittenTTSBackend(TTSBackend):
         "expr-voice-5-m", "expr-voice-5-f",
     ]
     DEFAULT_VOICE = "expr-voice-2-f"
+    # The model's own names for these ids (``voice_aliases`` in its config.json).
+    PRESET_VOICE_NAMES = {
+        "expr-voice-2-f": "Bella", "expr-voice-2-m": "Jasper",
+        "expr-voice-3-f": "Luna", "expr-voice-3-m": "Bruno",
+        "expr-voice-4-f": "Rosie", "expr-voice-4-m": "Hugo",
+        "expr-voice-5-f": "Kiki", "expr-voice-5-m": "Leo",
+    }
 
     def __init__(self):
         self._model = None
@@ -5062,12 +5069,14 @@ def preset_voices_of(cls) -> list[str]:
     return [v for v in voices if isinstance(v, str)]
 
 
-def list_backends(*, include_hidden: bool = False) -> list[dict]:
+def list_backends(*, include_hidden: bool = False, only: str | None = None) -> list[dict]:
     """Enumerate every registered backend with its availability state.
 
     On MPS, the explicit ``omnivoice-subprocess`` compatibility entry is
     omitted unless ``include_hidden`` is true. Internal callers validating or
-    retaining that stored id must opt in to hidden entries.
+    retaining that stored id must opt in to hidden entries. ``only`` lists that
+    one engine: probing the others imports their libraries, which takes long on
+    a first run.
 
     Per-entry shape (ENGINE-05 + ENGINE-06):
 
@@ -5098,6 +5107,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
           "supports_voice_design": Optional[bool],  # False = needs a reference clip;
                                                     #   None = undeclared (design allowed)
           "preset_voices":  list[str],              # built-in voice ids a request may pick (``voice``); [] = none
+          "preset_voice_names": dict[str, str],     # names to show for those ids; an id without one is shown as is
           "default_voice":  Optional[str],          # preset used when none is picked
           "max_ref_seconds": Optional[float],       # seconds of a clone clip the engine uses
           "ref_strategy": Optional[str],            # "best_window" | "head" | "full"; None = unverified
@@ -5140,7 +5150,9 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
     installable = _sidecar_installable_ids()
 
     out: list[dict] = []
-    for bid, cls in _REGISTRY.items():
+    # Reading a lazy entry imports its module, so choose before reading.
+    for bid in [b for b in _REGISTRY if only is None or b == only]:
+        cls = _REGISTRY[bid]
         if not include_hidden and caps.family == "mps" and bid == "omnivoice-subprocess":
             continue
         # The MLX twin of OmniVoice is not listed where MLX cannot exist.
@@ -5255,6 +5267,7 @@ def list_backends(*, include_hidden: bool = False) -> list[dict]:
             # engine really uses and how it picks it. None = not verified.
             "max_ref_seconds": getattr(cls, "max_ref_seconds", None),
             "preset_voices": preset_voices_of(cls),
+            "preset_voice_names": dict(getattr(cls, "PRESET_VOICE_NAMES", None) or {}),
             "default_voice": getattr(cls, "DEFAULT_VOICE", None) if preset_voices_of(cls) else None,
             "ref_strategy": getattr(cls, "ref_strategy", None),
             "install_hint": _INSTALL_HINTS.get(bid),
@@ -5561,7 +5574,7 @@ def active_routing() -> dict | None:
     try:
         # runner-agnostic on purpose: routing verdict display; generation routes map it with effective_engine_id().
         active = active_backend_id()
-        for b in list_backends(include_hidden=True):
+        for b in list_backends(include_hidden=True, only=active):
             if b.get("id") == active:
                 return {
                     "engine": active,
@@ -5678,6 +5691,15 @@ def ensure_active_engine_licence() -> None:
     ensure_engine_licence(cls)
 
 
+def shares_engine_instance(cls) -> bool:
+    """Whether the active-engine slot follows the shared engine cache for ``cls``.
+
+    One MLX engine per process, and one child process per isolated engine:
+    otherwise streaming and Generate would each keep the same model in memory.
+    """
+    return getattr(cls, "id", None) == "omnivoice-mlx" or hasattr(cls, "sidecar_script")
+
+
 def get_active_tts_backend(*, model=None) -> TTSBackend:
     """Return the configured backend, reusing a cached instance and releasing
     the previous engine on a switch (MM2-01).
@@ -5736,7 +5758,9 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
         # already released any *different* previous engine.
         return OmniVoiceBackend(model=model)
 
-    if bid == "omnivoice-mlx" and _active_instance_id == bid:
+    mlx = bid == "omnivoice-mlx"
+    shares_instance = shares_engine_instance(cls)
+    if shares_instance and _active_instance_id == bid:
         # The shared cache entry may have been dropped (runner switch) or swept
         # since this slot was filled: follow it, never keep a second copy.
         # Resolve, publish and return under one hold of the cache lock: a
@@ -5751,16 +5775,16 @@ def get_active_tts_backend(*, model=None) -> TTSBackend:
             _active_instance = shared
             _active_instance_id = bid
             _active_mlx_model_key = mlx_model_key
-        if stale is not None:
+        # A child process dropped from the cache was stopped there, and its
+        # ``unload`` goes by engine id: it would stop the shared one instead.
+        if stale is not None and mlx:
             _retire_and_stop(stale)
         return shared
 
     if _active_instance is None or _active_instance_id != bid:
         if cls is OmniVoiceBackend:
             _active_instance = OmniVoiceBackend(model=model)
-        elif bid == "omnivoice-mlx":
-            # One MLX engine per process: share the API path's cached instance
-            # so there is a single model, broker and lock (not two copies).
+        elif shares_instance:
             # Published and returned under the cache lock, as above.
             with _ENGINE_CACHE_LOCK:
                 shared = _active_instance = get_engine_instance(cls)
@@ -5977,12 +6001,13 @@ def get_engine_instance(cls, *, now: Optional[float] = None):
         if inst is None:
             # A runner switch away and back while a request still holds the
             # engine leaves the first instance retired but alive (loaded model,
-            # running broker). Take it back instead of building a second engine
+            # running broker or child process). Take it back instead of building a second engine
             # and broker next to it; it is only reused when still built for the
             # wanted model.
             retired = _RETIRED_ENGINES.get(cls) or []
             for cand in list(retired):
-                if hasattr(cand, "shutdown_broker") and not _built_for_other_model(cls, cand):
+                shared = hasattr(cand, "shutdown_broker") or hasattr(cls, "sidecar_script")
+                if shared and not _built_for_other_model(cls, cand):
                     retired.remove(cand)
                     inst = cand
                     _DROPPED_ENGINES.discard(cand)

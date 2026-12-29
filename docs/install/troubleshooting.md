@@ -68,6 +68,20 @@ Windows Smart App Control, WDAC or AppLocker refused to run the engine or load o
 
 Your antivirus quarantined or refused an engine file. Restore the file, add the runtime folder to its exclusions, then retry.
 
+### `CERTIFICATE_UNTRUSTED`
+
+A download was refused because its certificate is not signed by an issuer this computer knows (`invalid peer certificate: UnknownIssuer`). A company proxy, or antivirus that scans HTTPS, replaces the certificate with its own.
+
+When the setup tool does not know the issuer, runtime setup and engine installs run it once more with the certificates your computer trusts (`UV_SYSTEM_CERTS=1`) and keep using them for that run. The app's own resumable downloads of large packages do the same. The checks of pinned file hashes stay the same. An expired certificate or a wrong host name is not retried. If you set `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS` yourself, your value is used and nothing is retried: if it is `0`, remove it first, because the computer's certificates were then never tried.
+
+This message therefore means the computer does not trust the certificate either:
+
+- Ask your IT team to install the proxy's certificate on this computer.
+- Turn off HTTPS scanning in the antivirus.
+- Or use another network.
+
+Then press **Retry**.
+
 ### `EXEC_REFUSED`
 
 The OS refused to run the engine and left no evidence of what refused it. Smart App Control in Evaluation mode only audits launches, so that setting alone leaves this failure under `EXEC_REFUSED`. Add the runtime folder to your security software's exclusions, make sure it is not in a cloud-synced folder, then retry. If it persists, send the in-app report: it records the program, its signature and any blocks Windows logged.
@@ -88,7 +102,7 @@ Engine source code comes from GitHub. If GitHub is blocked or very slow, the ins
 
 **Cancel** next to a running engine install stops it. Finished downloads are kept, so installing again continues from them. **Delete** removes the engine's own files; downloaded packages stay in the shared package cache, which other engines use too. A repair that is built beside a working engine starts over after a cancel. An engine that worked before a repair stays usable if you cancel before its packages change.
 
-Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too and there is no other source, a connection that delivers nothing ends with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped. A connection that is only slow is never given up on: after every source was tried, the install goes on with the best one as long as it delivers 1 KB/s, and a download that keeps moving may take longer than an hour.
+Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too and there is no other source, a connection that delivers nothing ends with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped. A connection that is only slow is never given up on: after every source was tried, the install goes on with the best one as long as it delivers 1 KB/s, and a download that keeps moving may take longer than an hour. When a connection breaks off before a large package is complete, the install fetches that package separately from the same package index, continues it where it stopped for as long as each connection brings more, checks it against the hash the index lists, and hands it to the installer. A later install continues from there too. This needs about twice the package's size in free space and an index reachable over https without a password.
 
 Cancel and Restart on CPU interrupt the automatic retry countdown immediately;
 finished downloads remain cached. Runtime probes also drain verbose diagnostic
@@ -105,6 +119,8 @@ interrupted wheel is kept incomplete rather than published as a finished file.
 ### `RUNTIME_DOWNLOAD_INTERRUPTED`
 
 The connection dropped during a runtime download, as in `peer closed connection without sending TLS close_notify`. Retry keeps finished packages and resumes large multi-connection downloads (including the CPU, ROCm and cu126 PyTorch wheels), but other partial downloads start again. The same advice as `RUNTIME_DOWNLOAD_STALLED` applies if it repeats. The setup screen names the host that could not be reached: when it is `github.com`, choose the China, Russia or Restricted download region so GitHub downloads go through its proxy.
+
+Setup uses the proxy set on your computer, including an automatic proxy script (PAC), on macOS, Windows and Linux. `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, if set before VoiceStudio starts, take precedence. A proxy that does not answer is skipped. Model downloads after setup connect directly, or through the proxy in **Settings → Network**. If neither Hugging Face nor its mirror answers, they try the computer's proxy by themselves, unless you chose a download server yourself. A change of network counts from the next start.
 
 ### `DISK_FULL`
 
@@ -1495,10 +1511,24 @@ regional mirror). Each file is checked against the sha256 pinned in `uv.lock`
 before uv installs it from disk. The setup log shows `Fetching torch (3.2 GB)
 from download-r2.pytorch.org over 8 connections` and how long it took. If a
 server refuses byte ranges or the download fails, the log says so and uv
-downloads that file as before. The files wait in the runtime's `.wheel-prefetch`
+downloads that file as before. If uv then loses a connection, setup fetches the
+packages above 1 MB that are still missing the same way before it tries again,
+so a file continues where the connection dropped. When a package was cut while
+others came from these downloads, setup fetches the missing ones first, before
+uv makes another pass of its own. The files wait in the runtime's `.wheel-prefetch`
 folder and are deleted once the dependency install succeeds, including the
 partial parts of any file that fell back to uv's own download. Set `OMNIVOICE_SETUP_CONNECTIONS`
 to change the number of connections (up to 16), or to `1` to turn this off.
+
+**Python itself:** uv also starts Python's own archive (about 30 MB) over when the
+connection drops. When that download is cut partway, setup first fetches the
+archive from the same address in resumable parts, and only then tries the second
+server. After any other network failure the parts come after both servers.
+The second server is used only with the Auto region and without a
+`UV_PYTHON_INSTALL_MIRROR` of your own, and `OMNIVOICE_SETUP_CONNECTIONS=1` turns
+the parts off here too.
+Setup hands the fetched archive to uv, which checks its hash. Unfinished
+parts wait in the runtime's `.tmp/python-archive` folder for the next attempt.
 
 **CPU, ROCm and older NVIDIA cards:** these get PyTorch in a separate step after
 the locked packages (the CPU, ROCm or CUDA 12.6 build). Its large wheel is

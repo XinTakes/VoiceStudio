@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import type { get as httpsGet } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,7 @@ import {
   HttpStatusError,
   PREFETCH_MIN_BYTES,
   RangeUnsupportedError,
+  chooseWheel,
   downloadSegmented,
   httpsRangeTransport,
   localizeLockUrls,
@@ -23,6 +24,7 @@ import {
   prefetchWheels,
   wheelMatchesHost,
   type RangeTransport,
+  type WheelHost,
 } from './wheel-prefetch';
 
 const LOCK = readFileSync(join(__dirname, '..', '..', '..', 'uv.lock'), 'utf8');
@@ -118,6 +120,138 @@ describe('locked wheel planning (#3411)', () => {
     ]);
     // Cached packages and anything uv did not name are never fetched.
     expect(plan.some((wheel) => wheel.name === 'nvidia-cublas-cu12')).toBe(false);
+  });
+
+  // The files `uv pip compile -v` selected for these versions on each macOS.
+  it.each([
+    ['14.6', 'macosx_14_0'],
+    ['15.7.1', 'macosx_15_0'],
+    ['26.2', 'macosx_26_0'],
+    ['27.3', 'macosx_26_0'],
+  ])('plans the files uv installs on macOS %s', (macVersion, metal) => {
+    const lock = Object.entries({
+      'mlx-metal==0.32.4': [
+        'mlx_metal-0.32.4-py3-none-macosx_14_0_arm64.whl',
+        'mlx_metal-0.32.4-py3-none-macosx_15_0_arm64.whl',
+        'mlx_metal-0.32.4-py3-none-macosx_26_0_arm64.whl',
+      ],
+      'scipy==1.17.1': [
+        'scipy-1.17.1-cp311-cp311-macosx_12_0_arm64.whl',
+        'scipy-1.17.1-cp311-cp311-macosx_14_0_arm64.whl',
+      ],
+      'sherpa-onnx-core==1.13.6': [
+        'sherpa_onnx_core-1.13.6-py3-none-macosx_10_15_universal2.whl',
+        'sherpa_onnx_core-1.13.6-py3-none-macosx_11_0_arm64.whl',
+      ],
+      'torch==2.10.0': [
+        'torch-2.10.0-2-cp311-none-macosx_11_0_arm64.whl',
+        'torch-2.10.0-cp311-none-macosx_11_0_arm64.whl',
+      ],
+    });
+    const text = lock
+      .map(([pin, files]) => {
+        const [name, version] = pin.split('==');
+        const wheels = files.map(
+          (file) =>
+            `    { url = "https://files.example/${file}", hash = "sha256:${'0'.repeat(64)}", size = 80000000 },`,
+        );
+        return `[[package]]\nname = "${name}"\nversion = "${version}"\nwheels = [\n${wheels.join('\n')}\n]\n`;
+      })
+      .join('\n');
+    const output = [
+      'Using CPython 3.11.16',
+      ...lock.map(([pin]) => `DEBUG Identified uncached distribution: ${pin}`),
+    ].join('\n');
+    const plan = planWheelPrefetch(text, output, { platform: 'darwin', arch: 'arm64', macVersion });
+    expect(plan.map((wheel) => wheel.filename)).toEqual([
+      `mlx_metal-0.32.4-py3-none-${metal}_arm64.whl`,
+      'scipy-1.17.1-cp311-cp311-macosx_14_0_arm64.whl',
+      'sherpa_onnx_core-1.13.6-py3-none-macosx_11_0_arm64.whl',
+      'torch-2.10.0-2-cp311-none-macosx_11_0_arm64.whl',
+    ]);
+  });
+
+  it('plans PyTorch from the real lock on a Mac', () => {
+    const plan = planWheelPrefetch(
+      LOCK,
+      `Using CPython 3.11.16\nDEBUG Identified uncached distribution: torch==${TORCH}`,
+      { platform: 'darwin', arch: 'arm64', macVersion: '15.7.1' },
+    );
+    expect(plan.map((wheel) => wheel.name)).toEqual(['torch']);
+  });
+
+  const pick = (host: Partial<WheelHost>, ...filenames: string[]) =>
+    chooseWheel(
+      filenames.map((filename) => ({
+        name: 'x',
+        version: '1',
+        url: `https://files.example/${filename}`,
+        filename,
+        sha256: '0'.repeat(64),
+        size: 1,
+      })),
+      { platform: 'darwin', arch: 'arm64', pythonMinor: 11, ...host },
+    )?.filename;
+
+  it('chooses the newest macOS level this Mac runs', () => {
+    const levels = ['14', '15', '26'].map((major) => `x-1-py3-none-macosx_${major}_0_arm64.whl`);
+    expect(pick({ macVersion: '14.6' }, ...levels)).toBe(levels[0]);
+    expect(pick({ macVersion: '15.7.1' }, ...levels)).toBe(levels[1]);
+    expect(pick({ macVersion: '27.3' }, ...levels)).toBe(levels[2]);
+    expect(pick({ macVersion: '13.0' }, ...levels)).toBeUndefined();
+    // Without the version the choice stays uv's.
+    expect(pick({}, ...levels)).toBeUndefined();
+  });
+
+  it('chooses by Python tag, then processor, then build number', () => {
+    const mac = { macVersion: '15.0' };
+    expect(
+      pick(
+        mac,
+        'x-1-cp39-abi3-macosx_11_0_arm64.whl',
+        'x-1-cp311-abi3-macosx_11_0_arm64.whl',
+        'x-1-py3-none-any.whl',
+      ),
+    ).toBe('x-1-cp311-abi3-macosx_11_0_arm64.whl');
+    expect(
+      pick(
+        mac,
+        'x-1-cp311-cp311-macosx_11_0_universal2.whl',
+        'x-1-cp311-cp311-macosx_11_0_arm64.whl',
+      ),
+    ).toBe('x-1-cp311-cp311-macosx_11_0_arm64.whl');
+    const builds = ['', '2-', '10-'].map((b) => `x-1-${b}cp311-none-macosx_11_0_arm64.whl`);
+    expect(pick(mac, ...builds)).toBe(builds[2]);
+  });
+
+  it('ignores Python tags newer than the interpreter', () => {
+    const closest = 'x-1-cp310-abi3-macosx_11_0_arm64.whl';
+    expect(pick({ macVersion: '15.0' }, 'x-1-cp39.cp312-abi3-macosx_11_0_arm64.whl', closest)).toBe(
+      closest,
+    );
+  });
+
+  it('leaves unknown platform levels to uv even when one Python tag fits better', () => {
+    expect(
+      pick(
+        { platform: 'linux', arch: 'x64' },
+        'x-1-cp311-cp311-manylinux_2_34_x86_64.whl',
+        'x-1-cp310-abi3-manylinux_2_17_x86_64.whl',
+      ),
+    ).toBeUndefined();
+    expect(
+      pick({}, 'x-1-cp311-cp311-macosx_26_0_arm64.whl', 'x-1-cp310-abi3-macosx_11_0_arm64.whl'),
+    ).toBeUndefined();
+  });
+
+  it('leaves two Linux C library levels to uv', () => {
+    expect(
+      pick(
+        { platform: 'linux', arch: 'x64' },
+        'x-1-cp311-abi3-manylinux_2_28_x86_64.whl',
+        'x-1-cp311-abi3-manylinux_2_34_x86_64.whl',
+      ),
+    ).toBeUndefined();
   });
 
   it('plans nothing when the dry run format is not recognised', () => {
@@ -288,12 +422,13 @@ describe('segmented download (#3411)', () => {
     const prototype = Object.getPrototypeOf(probe) as typeof probe;
     await probe.close();
     const write = prototype.write as (...args: unknown[]) => Promise<{ bytesWritten: number }>;
-    const short = vi
-      .spyOn(prototype, 'write')
-      .mockImplementation(function (this: unknown, ...args: unknown[]) {
-        const [buffer, offset, length, position] = args as [Buffer, number, number, number];
-        return write.call(this, buffer, offset, Math.min(length, 700), position);
-      } as never);
+    const short = vi.spyOn(prototype, 'write').mockImplementation(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      const [buffer, offset, length, position] = args as [Buffer, number, number, number];
+      return write.call(this, buffer, offset, Math.min(length, 700), position);
+    } as never);
     try {
       await downloadSegmented(join(dir, 'w.whl'), {
         urls: ['https://example.test/w.whl'],
@@ -530,6 +665,25 @@ describe('prefetching planned wheels (#3411)', () => {
     );
     expect(log).toHaveBeenCalledWith(expect.stringContaining('over 8 connections'));
     for (const [line] of log.mock.calls) expect(line).not.toMatch(/^Download(ing|ed)\b/);
+  });
+
+  it('keeps the parts of wheels the lock still names but this pass leaves out', async () => {
+    const dir = join(await scratch(), 'prefetch');
+    const other = 'ab12'.repeat(16);
+    const parts = join(dir, other.slice(0, 16));
+    const stale = join(dir, 'cd34'.repeat(4));
+    await mkdir(parts, { recursive: true });
+    await mkdir(stale);
+    await prefetchWheels([{ ...wheel, size: data.length }], {
+      dir,
+      connections: 8,
+      transport: memoryTransport(data).transport,
+      signal: new AbortController().signal,
+      chunkBytes: 16 * 1024 ** 2,
+      lockText: `hash = "sha256:${other}"`,
+    });
+    expect(existsSync(parts)).toBe(true);
+    expect(existsSync(stale)).toBe(false);
   });
 
   it('leaves a wheel to uv when its download fails, and withdraws its progress', async () => {

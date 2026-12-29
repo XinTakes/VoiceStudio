@@ -21,6 +21,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { Spinner } from '@/components/ui/spinner';
 import { apiJson, describeError } from '@/lib/api/client';
 import { useAppActivities } from '@/lib/app-activity';
 import { relaxWhenBackendBusy } from '@/lib/status-polling';
@@ -90,6 +91,8 @@ export function PerformanceSettings() {
     refetchInterval: () => relaxWhenBackendBusy(5000),
   });
   const gpu = useGpuReading(hardware.isError ? undefined : hardware.data, 2);
+  // A failed load is not still loading.
+  const waiting = (query: { isError: boolean }) => (query.isError ? '—' : t('common.loading'));
   const gb = (value: number | undefined) =>
     value == null || !Number.isFinite(value) ? '-' : value.toFixed(2) + ' GB';
   const memoryPercent = hardware.data?.total_ram
@@ -163,7 +166,7 @@ export function PerformanceSettings() {
               {t('settings.device_family_cpu')}
             </span>
           }
-          description={hardware.data?.cpu_model || t('common.loading')}
+          description={hardware.data?.cpu_model || waiting(hardware)}
         >
           <div className="w-full space-y-2">
             <p className="text-xs tabular-nums text-muted-foreground">
@@ -177,7 +180,7 @@ export function PerformanceSettings() {
                   ]
                     .filter(Boolean)
                     .join(' · ')
-                : t('common.loading')}
+                : waiting(hardware)}
             </p>
             <UsageBar
               label={t('settings.device_family_cpu')}
@@ -196,7 +199,11 @@ export function PerformanceSettings() {
               {t('settings.device_family_gpu')}
             </span>
           }
-          description={hardware.data?.gpu_name || t('modelSettings.unavailable')}
+          description={
+            hardware.data
+              ? hardware.data.gpu_name || t('modelSettings.unavailable')
+              : waiting(hardware)
+          }
         >
           <div className="w-full space-y-2">
             {gpu.memory && (
@@ -204,7 +211,7 @@ export function PerformanceSettings() {
             )}
             {gpu.percent == null ? (
               <p className="text-xs text-muted-foreground">
-                {hardware.isLoading ? t('common.loading') : gpu.value}
+                {hardware.data ? gpu.value : waiting(hardware)}
               </p>
             ) : (
               <UsageBar
@@ -228,7 +235,7 @@ export function PerformanceSettings() {
           description={
             hardware.data
               ? `${gb(hardware.data.ram)} / ${gb(hardware.data.total_ram)}`
-              : t('common.loading')
+              : waiting(hardware)
           }
         >
           <UsageBar
@@ -247,9 +254,7 @@ export function PerformanceSettings() {
               {t('about.platform')}
             </span>
           }
-          description={
-            info.data ? `${info.data.platform} · ${info.data.arch}` : t('common.loading')
-          }
+          description={info.data ? `${info.data.platform} · ${info.data.arch}` : waiting(info)}
         >
           <p className="text-xs text-muted-foreground">
             {t('about.python')}:{' '}
@@ -426,20 +431,24 @@ function OffloadAfterGeneration() {
             : t('settings.offload_after_generation_note')
         }
       >
-        <Switch
-          aria-label={t('settings.offload_after_generation')}
-          checked={!!state?.enabled}
-          disabled={!state || action.busy || state.env_pinned}
-          onCheckedChange={(enabled) =>
-            void action.run(async () => {
-              const saved = await apiJson<OffloadState>(
-                '/api/settings/perf/offload-after-generation',
-                { method: 'PUT', body: JSON.stringify({ enabled }) },
-              );
-              client.setQueryData(['offload-after-generation'], saved);
-            })
-          }
-        />
+        {state ? (
+          <Switch
+            aria-label={t('settings.offload_after_generation')}
+            checked={!!state.enabled}
+            disabled={action.busy || state.env_pinned}
+            onCheckedChange={(enabled) =>
+              void action.run(async () => {
+                const saved = await apiJson<OffloadState>(
+                  '/api/settings/perf/offload-after-generation',
+                  { method: 'PUT', body: JSON.stringify({ enabled }) },
+                );
+                client.setQueryData(['offload-after-generation'], saved);
+              })
+            }
+          />
+        ) : (
+          query.isPending && <Spinner aria-label={t('common.loading')} />
+        )}
       </SettingsRow>
       {state?.env_pinned && (
         <p className="p-4 text-sm text-muted-foreground">
@@ -561,10 +570,16 @@ function ComputeDevice() {
       </SettingsRow>
       <SettingsRow id="compute-active" title={t('settings.compute_active_pytorch')}>
         <span className="text-sm">
-          {state ? t('settings.device_family_' + state.effective_family) : t('common.loading')}
+          {state ? (
+            t('settings.device_family_' + state.effective_family)
+          ) : query.isError ? (
+            '—'
+          ) : (
+            <Spinner aria-label={t('common.loading')} />
+          )}
         </span>
       </SettingsRow>
-      {((cuda?.devices.length || 0) > 1 || cuda?.value !== 'auto') && (
+      {cuda && (cuda.devices.length > 1 || cuda.value !== 'auto') && (
         <SettingsRow
           id="cuda-device"
           title={t('settings.device_family_cuda')}
@@ -654,7 +669,6 @@ function CompileSetting() {
         signal,
       }),
   });
-  const isLoading = query.isPending;
   // #2135 made this a host-independent recovery control, including Linux CUDA.
   return (
     <SettingsSection icon={CpuIcon} title={t('settings.perf_title')}>
@@ -664,20 +678,24 @@ function CompileSetting() {
         descriptionOnDemand
         description={query.data === undefined ? undefined : t('settings.perf_torch_compile_note')}
       >
-        <Switch
-          aria-label={t('settings.perf_torch_compile')}
-          checked={!!query.data?.enabled}
-          disabled={isLoading || action.busy}
-          onCheckedChange={(enabled) =>
-            void action.run(async () => {
-              const state = await apiJson('/api/settings/perf/torch-compile-disabled', {
-                method: 'PUT',
-                body: JSON.stringify({ enabled }),
-              });
-              client.setQueryData(['torch-compile-disabled'], state);
-            })
-          }
-        />
+        {query.data ? (
+          <Switch
+            aria-label={t('settings.perf_torch_compile')}
+            checked={!!query.data.enabled}
+            disabled={action.busy}
+            onCheckedChange={(enabled) =>
+              void action.run(async () => {
+                const state = await apiJson('/api/settings/perf/torch-compile-disabled', {
+                  method: 'PUT',
+                  body: JSON.stringify({ enabled }),
+                });
+                client.setQueryData(['torch-compile-disabled'], state);
+              })
+            }
+          />
+        ) : (
+          query.isPending && <Spinner aria-label={t('common.loading')} />
+        )}
       </SettingsRow>
       <p className="p-4 text-xs text-muted-foreground">{t('settings.compute_device_restart')}</p>
       {(action.error || query.isError) && <ErrorRow retry={() => void query.refetch()} />}

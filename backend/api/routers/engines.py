@@ -1220,7 +1220,7 @@ def select_engine(req: SelectEngineRequest):
     if req.family == "asr" and req.model_id is not None:
         if req.backend_id not in {"faster-whisper", "faster-whisper-isolated"}:
             raise HTTPException(400, "This ASR engine does not accept a CTranslate2 model")
-        from api.routers.setup.models import KNOWN_MODELS, is_cached
+        from api.routers.setup.models import KNOWN_MODELS, is_installed
 
         model = next((item for item in KNOWN_MODELS if item["repo_id"] == req.model_id), None)
         compatible = req.model_id.startswith("Systran/faster-") or req.model_id == (
@@ -1228,13 +1228,17 @@ def select_engine(req: SelectEngineRequest):
         )
         if model is None or str(model.get("role", "")).lower() != "asr" or not compatible:
             raise HTTPException(400, "This model is not compatible with Faster-Whisper")
-        if not is_cached(req.model_id):
+        if not is_installed(model):
             raise HTTPException(409, "Install this ASR model before selecting it")
         try:
             asr_backend.select_faster_whisper_model(req.model_id)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
     prefs.set_(pref_key, req.backend_id)
+    if req.family == "tts":
+        from services.performance_profiles import note_tts_selection
+
+        note_tts_selection(req.backend_id)
     return {
         "family": req.family,
         # runner-agnostic on purpose: engine list display; generation routes map it with effective_engine_id().

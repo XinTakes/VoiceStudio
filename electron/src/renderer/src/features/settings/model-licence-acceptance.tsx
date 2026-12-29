@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
@@ -13,9 +13,11 @@ import { platformFamily, type PlatformFamily } from '@/components/bridge';
 import { ApiError, apiJson } from '@/lib/api/client';
 import { cn } from '@/lib/utils';
 import {
+  MODEL_LICENCE_ASK_EVENT,
   MODEL_LICENCE_REQUIRED_EVENT,
   modelLicenseCategory,
   type ModelLicenceAcceptance,
+  type ModelLicenceAsk,
   type ModelLicenceDetails,
   type ModelLicenceRequirement,
 } from './model-license-contract';
@@ -180,84 +182,89 @@ export function LicenceAcceptanceFooter({
     <>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {children}
-        {(pending.length > 0 || error) && (
+        {pending.length > 0 && (
           <div
             data-licence-acceptance
             data-platform={platform}
-            className="space-y-2 border-t border-border/65 px-5 py-3"
+            className="border-t border-border/65 px-5 py-3"
           >
-            {pending.length > 0 && (
-              <>
-                <p className="text-sm leading-relaxed text-foreground/85">
-                  {t('modelLicense.acceptNotice')}
-                </p>
-                <ul
-                  className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border"
-                  aria-live="polite"
-                >
-                  {pending.map((model, index) => {
-                    const id = `${baseId}-${index}`;
-                    const checkedModel = !!checked[model.repo_id];
-                    return (
-                      <li key={model.repo_id}>
-                        <label
-                          htmlFor={id}
-                          className={cn(
-                            'flex cursor-pointer items-start gap-3 px-3 py-2.5 text-sm transition-colors motion-reduce:transition-none',
-                            checkedModel ? 'bg-primary/[0.06]' : 'hover:bg-muted/50',
-                          )}
-                        >
-                          <input
-                            id={id}
-                            type="checkbox"
-                            checked={checkedModel}
-                            disabled={busy || model.termsLoaded === false}
-                            onChange={(event) => {
-                              const value = event.currentTarget.checked;
-                              setChecked((prev) => ({ ...prev, [model.repo_id]: value }));
-                            }}
-                            className={cn(
-                              'mt-0.5 size-4 shrink-0 accent-primary focus-visible:ring-2 focus-visible:ring-ring',
-                              platform === 'windows' && 'rounded-[4px]',
-                            )}
-                          />
-                          <span className="min-w-0 flex-1 space-y-0.5">
-                            {pending.length > 1 && (
-                              <span
-                                aria-hidden="true"
-                                className="flex items-center gap-1.5 font-medium text-foreground"
-                              >
-                                <ModelLicenseIcon
-                                  category={modelLicenseCategory(model.category)}
-                                  className="size-3.5 shrink-0"
-                                />
-                                <span
-                                  data-model-label={model.label}
-                                  className="break-all after:content-[attr(data-model-label)]"
-                                />
-                              </span>
-                            )}
-                            <span className="block leading-snug text-foreground/80">
-                              {t('modelLicense.acceptCheckbox', { model: model.label })}
-                            </span>
-                          </span>
-                        </label>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </>
-            )}
-            {error && (
-              <p role="alert" className="text-sm text-destructive">
-                {t(
-                  error === 'changed' ? 'modelLicense.acceptChanged' : 'modelLicense.acceptFailed',
-                )}
-              </p>
-            )}
+            <p className="text-sm leading-relaxed text-foreground/85">
+              {t('modelLicense.acceptNotice')}
+            </p>
           </div>
         )}
       </div>
+      {/* Outside the scrolling text: in a small window the boxes were below the
+          edge, and the disabled Accept button gave no hint that they exist. */}
+      {(pending.length > 0 || error) && (
+        <div
+          data-licence-boxes
+          className="max-h-[35dvh] shrink-0 space-y-2 overflow-y-auto border-t border-border/65 px-5 py-2.5"
+        >
+          {pending.length > 0 && (
+            <ul
+              className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border"
+              aria-live="polite"
+            >
+              {pending.map((model, index) => {
+                const id = `${baseId}-${index}`;
+                const checkedModel = !!checked[model.repo_id];
+                return (
+                  <li key={model.repo_id}>
+                    <label
+                      htmlFor={id}
+                      className={cn(
+                        'flex cursor-pointer items-start gap-3 px-3 py-2.5 text-sm transition-colors motion-reduce:transition-none',
+                        checkedModel ? 'bg-primary/[0.06]' : 'hover:bg-muted/50',
+                      )}
+                    >
+                      <input
+                        id={id}
+                        type="checkbox"
+                        checked={checkedModel}
+                        disabled={busy || model.termsLoaded === false}
+                        onChange={(event) => {
+                          const value = event.currentTarget.checked;
+                          setChecked((prev) => ({ ...prev, [model.repo_id]: value }));
+                        }}
+                        className={cn(
+                          'mt-0.5 size-4 shrink-0 accent-primary focus-visible:ring-2 focus-visible:ring-ring',
+                          platform === 'windows' && 'rounded-[4px]',
+                        )}
+                      />
+                      <span className="min-w-0 flex-1 space-y-0.5">
+                        {pending.length > 1 && (
+                          <span
+                            aria-hidden="true"
+                            className="flex items-center gap-1.5 font-medium text-foreground"
+                          >
+                            <ModelLicenseIcon
+                              category={modelLicenseCategory(model.category)}
+                              className="size-3.5 shrink-0"
+                            />
+                            <span
+                              data-model-label={model.label}
+                              className="break-all after:content-[attr(data-model-label)]"
+                            />
+                          </span>
+                        )}
+                        <span className="block leading-snug text-foreground/80">
+                          {t('modelLicense.acceptCheckbox', { model: model.label })}
+                        </span>
+                      </span>
+                    </label>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {t(error === 'changed' ? 'modelLicense.acceptChanged' : 'modelLicense.acceptFailed')}
+            </p>
+          )}
+        </div>
+      )}
       <div data-licence-actions className={footerActionsClass(platform)}>
         {accepted.map((model) => (
           <Button
@@ -297,23 +304,50 @@ export function LicenceAcceptanceFooter({
   );
 }
 
-/** App-level dialog for a `model_licence_required` error from any feature. */
+/**
+ * App-level dialog for a `model_licence_required` error from any feature, and
+ * for a feature that asks before it downloads (`askModelLicences`).
+ */
 export function ModelLicenceGate() {
   const { t } = useTranslation();
   const platform = platformFamily();
   const [models, setModels] = useState<ModelLicenceRequirement[] | null>(null);
   const [done, setDone] = useState(false);
+  /** Set while a feature waits for the answer; every way out must give one. */
+  const waiting = useRef<ModelLicenceAsk['answer'] | null>(null);
+  /** The request on screen now; an acceptance still being saved may belong to an earlier one. */
+  const shown = useRef<ModelLicenceRequirement[] | null>(null);
+  const answer = (accepted: boolean) => {
+    const waiter = waiting.current;
+    waiting.current = null;
+    waiter?.(accepted);
+    return !!waiter;
+  };
 
   useEffect(() => {
+    const show = (required: ModelLicenceRequirement[]) => {
+      answer(false);
+      shown.current = required;
+      setModels(required);
+      setDone(false);
+    };
     const onRequired = (event: Event) => {
       const detail = (event as CustomEvent<ModelLicenceRequirement[]>).detail;
-      if (Array.isArray(detail) && detail.length) {
-        setModels(detail);
-        setDone(false);
-      }
+      if (Array.isArray(detail) && detail.length) show(detail);
+    };
+    const onAsk = (event: Event) => {
+      const ask = (event as CustomEvent<ModelLicenceAsk>).detail;
+      event.preventDefault();
+      show(ask.models);
+      waiting.current = ask.answer;
     };
     window.addEventListener(MODEL_LICENCE_REQUIRED_EVENT, onRequired);
-    return () => window.removeEventListener(MODEL_LICENCE_REQUIRED_EVENT, onRequired);
+    window.addEventListener(MODEL_LICENCE_ASK_EVENT, onAsk);
+    return () => {
+      window.removeEventListener(MODEL_LICENCE_REQUIRED_EVENT, onRequired);
+      window.removeEventListener(MODEL_LICENCE_ASK_EVENT, onAsk);
+      answer(false);
+    };
   }, []);
 
   const queries = useQueries({
@@ -326,6 +360,8 @@ export function ModelLicenceGate() {
   });
 
   const close = () => {
+    answer(false);
+    shown.current = null;
     setModels(null);
     setDone(false);
   };
@@ -346,6 +382,16 @@ export function ModelLicenceGate() {
       termsLoaded: queries[index]?.isSuccess === true,
     };
   });
+
+  // The catalogue that asked may be older than an acceptance made elsewhere:
+  // with nothing left to accept there is no button, so go on without one.
+  const nothingLeft =
+    !!models &&
+    queries.every((query) => query.isSuccess && !query.isFetching) &&
+    acceptable.every((model) => !model.required || model.accepted);
+  useEffect(() => {
+    if (nothingLeft && answer(true)) close();
+  }, [nothingLeft, models]);
 
   return (
     <Dialog open={!!models} onOpenChange={(open) => !open && close()}>
@@ -392,7 +438,12 @@ export function ModelLicenceGate() {
         {models ? (
           <LicenceAcceptanceFooter
             models={acceptable}
-            onAccepted={() => setDone(true)}
+            // A feature that asked goes on by itself; otherwise say what to do next.
+            onAccepted={() => {
+              if (shown.current !== models) return;
+              if (answer(true)) close();
+              else setDone(true);
+            }}
             onClose={close}
           >
             <div className="space-y-3 px-5 pt-4 pb-2">

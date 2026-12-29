@@ -46,6 +46,7 @@ layout resolved per-OS (``Scripts/python.exe`` vs ``bin/python``).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import itertools
 import json
 import logging
@@ -63,11 +64,11 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from core.config import DATA_DIR, get_engines_dir
 from core.contained_subprocess import OwnedPopen, WindowsJobPopen, spawn_owned
-from engines import ace_music
+from engines import ace_music, moss_sfx
 from engines._pth_ascii import make_pth_files_ascii
 
 logger = logging.getLogger("omnivoice.sidecar_install")
@@ -123,6 +124,8 @@ _RC_STALLED = -2
 # compression GitHub may change). An archive that matches is the reviewed
 # source whichever server sent it, so these may also come from the proxy.
 _SOURCE_DIGESTS = {
+    "4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8":  # MOSS-SoundEffect on MLX
+        "45c0169134b88862906c53ff348cff5eb22149c2636962f531979009ed4f9386",
     "929bfb7546387d5b4a5ef3135612af0c768a3977":  # ACE-Music
         "ad9fc98b5e1e6d54bbfc9e438095b4b63d3d3c2fd92bb5abcb51942cf8986b03",
     "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc":  # CosyVoice
@@ -651,6 +654,72 @@ def _pyworld_install_args(
     return ("{checkout}/third_party/PyWorld",)
 
 
+_SFX_CUDA_SPEC = SidecarSpec(
+    engine_id="moss-soundeffect",
+    display_name="MOSS-SoundEffect v2.0",
+    repo_url="https://github.com/OpenMOSS/MOSS-TTS.git",
+    tarball_url=(
+        "https://github.com/OpenMOSS/MOSS-TTS/archive/"
+        "934d6826b084c46a0d033402174d5f8ac4ed2519.tar.gz"
+    ),
+    checkout_dirname="MOSS-TTS",
+    env_var="OMNIVOICE_MOSS_SFX_DIR",
+    probe_module="moss_soundeffect_v2",
+    source_revision="934d6826b084c46a0d033402174d5f8ac4ed2519",
+    source_required_path="moss_soundeffect_v2/pyproject.toml",
+    # Upstream requires-python is >=3.12.
+    venv_args=("--python", "3.12"),
+    install_args=("-e", "{checkout}/moss_soundeffect_v2"),
+    torch_pins=("torch==2.9.0", "torchaudio==2.9.0", "torchvision==0.24.0"),
+    weights_repo_id=moss_sfx.CUDA_WEIGHTS[0],
+    weights_revision=moss_sfx.CUDA_WEIGHTS[1],
+    weights_subdir="checkpoints",
+    weights_config_names=("model_index.json",),
+    host_supported=_sfx_host,
+    docs_path="docs/engines/moss-soundeffect.md",
+    # ~8 GB venv (CUDA torch + gradio + audiotools) and 11.2 GB of weights.
+    required_bytes=22 * _GIB,
+    weights_bytes=moss_sfx.CUDA_WEIGHTS[2],
+    dependency_bytes=8 * _GIB,
+    temporary_free_bytes=8 * _GIB,
+    disk_confidence="estimated",
+    installed_probe=_sfx_installed,
+)
+
+# The same engine on Apple Silicon: a community MLX port (Apache-2.0) at the
+# reviewed commit, with its own 4-bit conversion of the weights. Its
+# pyproject.toml leaves out four packages it imports, so they are named here.
+_SFX_MLX_SPEC = SidecarSpec(
+    engine_id="moss-soundeffect",
+    display_name="MOSS-SoundEffect v2.0",
+    repo_url="https://github.com/xocialize/moss-soundeffect-mlx.git",
+    tarball_url=(
+        "https://github.com/xocialize/moss-soundeffect-mlx/archive/"
+        "4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8.tar.gz"
+    ),
+    checkout_dirname="moss-soundeffect-mlx",
+    env_var="OMNIVOICE_MOSS_SFX_DIR",
+    probe_module="moss_sfx_mlx.pipeline_mlx",
+    source_revision="4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8",
+    source_required_path="moss_sfx_mlx/pipeline_mlx.py",
+    venv_args=("--python", "3.12"),
+    install_args=("-e", "{checkout}", "mlx==0.32.4", "mlx-lm==0.29.1",
+                  "transformers==4.57.1", "ftfy", "regex", "tqdm"),
+    weights_repo_id=moss_sfx.MLX_WEIGHTS[0],
+    weights_revision=moss_sfx.MLX_WEIGHTS[1],
+    weights_subdir="checkpoints",
+    weights_config_names=("model_index.json",),
+    host_supported=_sfx_host,
+    docs_path="docs/engines/moss-soundeffect.md",
+    required_bytes=9 * _GIB,
+    weights_bytes=moss_sfx.MLX_WEIGHTS[2],
+    dependency_bytes=1 * _GIB,
+    temporary_free_bytes=2 * _GIB,
+    disk_confidence="estimated",
+    installed_probe=_sfx_installed,
+)
+
+
 SPECS: dict[str, SidecarSpec] = {
     "indextts2": SidecarSpec(
         engine_id="indextts2",
@@ -884,37 +953,7 @@ SPECS: dict[str, SidecarSpec] = {
     # pins numpy==1.26.4 / transformers==4.57.1 and CUDA 12.8 torch 2.9.0, so it
     # gets its own Python 3.12 venv; the weights are the diffusers-style v2.0
     # repository, downloaded only when the user clicks Install.
-    "moss-soundeffect": SidecarSpec(
-        engine_id="moss-soundeffect",
-        display_name="MOSS-SoundEffect v2.0",
-        repo_url="https://github.com/OpenMOSS/MOSS-TTS.git",
-        tarball_url=(
-            "https://github.com/OpenMOSS/MOSS-TTS/archive/"
-            "934d6826b084c46a0d033402174d5f8ac4ed2519.tar.gz"
-        ),
-        checkout_dirname="MOSS-TTS",
-        env_var="OMNIVOICE_MOSS_SFX_DIR",
-        probe_module="moss_soundeffect_v2",
-        source_revision="934d6826b084c46a0d033402174d5f8ac4ed2519",
-        source_required_path="moss_soundeffect_v2/pyproject.toml",
-        # Upstream requires-python is >=3.12.
-        venv_args=("--python", "3.12"),
-        install_args=("-e", "{checkout}/moss_soundeffect_v2"),
-        torch_pins=("torch==2.9.0", "torchaudio==2.9.0", "torchvision==0.24.0"),
-        weights_repo_id="OpenMOSS-Team/MOSS-SoundEffect-v2.0",
-        weights_revision="e35df4d82fbe87fcd5d14e5d100e349c0c3c076d",
-        weights_subdir="checkpoints",
-        weights_config_names=("model_index.json",),
-        host_supported=_sfx_host,
-        docs_path="docs/engines/moss-soundeffect.md",
-        # ~8 GB venv (CUDA torch + gradio + audiotools) and 11.2 GB of weights.
-        required_bytes=22 * _GIB,
-        weights_bytes=11_230_170_282,
-        dependency_bytes=8 * _GIB,
-        temporary_free_bytes=8 * _GIB,
-        disk_confidence="estimated",
-        installed_probe=_sfx_installed,
-    ),
+    "moss-soundeffect": _SFX_MLX_SPEC if moss_sfx.MLX else _SFX_CUDA_SPEC,
     # PyPI packages rather than repositories: nothing to clone, and the managed
     # root holds only the engine's own venv. The pins are the app's own
     # optional extras (a test ties the two together), so the engine runs the
@@ -1195,6 +1234,10 @@ def _expand(value: str, checkout: Path) -> str:
     ).replace(
         "{checkout}", str(checkout)
     )
+
+
+#: Every recipe, also the ones for another kind of computer than this one.
+ALL_SPECS = (*(s for s in SPECS.values() if s.engine_id != "moss-soundeffect"), _SFX_CUDA_SPEC, _SFX_MLX_SPEC)
 
 
 def get_spec(engine_id: str) -> Optional[SidecarSpec]:
@@ -1601,6 +1644,10 @@ class _StepError(Exception):
         self.remediation = remediation
 
 
+class _DiskFull(_StepError):
+    """No other source is tried after this: each would write more."""
+
+
 class _InstallCancelled(BaseException):
     """The user stopped the install. Not an ``Exception``: no retry, fallback
     source or error report may treat it as a failure to recover from."""
@@ -1731,11 +1778,26 @@ _TRANSIENT_NETWORK_MARKERS = (
     "429 too many requests",
     "dns error",
 )
+# An untrusted issuer, which a proxy or antivirus causes; not an expired
+# certificate (the clock) or a wrong host name.
+_UNTRUSTED_CERTIFICATE = re.compile(
+    r"unknown ?issuer|unable to get local issuer|self[- ]signed certificate")
+# Either one set by the user is their choice; uv rejects an empty value.
+_UV_CERTIFICATE_ENV_VARS = ("UV_SYSTEM_CERTS", "UV_NATIVE_TLS")
+_CERTIFICATE_REMEDIATION = (
+    "A company proxy or antivirus replaces the download server's certificate and "
+    "this computer does not trust it either. Ask IT to install its certificate, "
+    "turn off HTTPS scanning, or use another network, then re-run the install."
+)
 _WINDOWS_LOCK_MARKERS = ("(os error 32)", "(os error 5)", "[winerror 32]", "[winerror 5]")
 _NETWORK_REMEDIATION = (
     "Check your internet connection, VPN or firewall; behind a proxy, set "
     "HTTPS_PROXY in Settings → Environment. Then re-run the install."
 )
+
+
+def _certificate_untrusted(lines: Iterable[str]) -> bool:
+    return bool(_UNTRUSTED_CERTIFICATE.search(_flat_output(lines)))
 
 
 def _packages_unreachable(lines: Iterable[str]) -> bool:
@@ -2827,13 +2889,17 @@ def _step_create_venv(spec: SidecarSpec, job: dict) -> None:
     uv_env = uv_subprocess_env(Path(get_engines_dir(DATA_DIR)))
     argv = [uv, "venv", str(venv_dir), *spec.venv_args]
     rc = _run_logged(job, argv, timeout=_UV_VENV_TIMEOUT_S, env=uv_env)
-    cause = _transient_cause(job.get("_last_run_output") or ()) if rc > 0 else None
+    output = job.get("_last_run_output") or ()
+    cause = _transient_cause(output) if rc > 0 and not _certificate_untrusted(output) else None
     if cause:
         _log(job, f"uv venv hit a temporary {cause} error; retrying once …")
         _pause(job, _RETRY_DELAY_S)
         _remove_tree(venv_dir)
         rc = _run_logged(job, argv, timeout=_UV_VENV_TIMEOUT_S, env=uv_env)
     if rc != 0 or not py.is_file():
+        if _certificate_untrusted(job.get("_last_run_output") or ()):
+            raise _StepError(f"uv venv failed (exit {rc}): untrusted certificate.",
+                             _CERTIFICATE_REMEDIATION)
         network = _transient_cause(job.get("_last_run_output") or ()) == "network"
         raise _StepError(
             f"uv venv failed (exit {rc}) at {venv_dir}.",
@@ -2900,14 +2966,24 @@ def _install_deps(spec: SidecarSpec, job: dict) -> None:
     stalled: Optional[_StepError] = None
     try:
         rc = _run_uv_install(job, argv, env)
+    except _DiskFull:
+        raise
     except _StepError as exc:  # stalled twice
         rc, stalled = _RC_STALLED, exc
-    if stalled or (rc > 0 and _packages_unreachable(job.get("_last_run_output") or ())):
-        settled = 0 if _install_locked_packages(spec, job, py, env) else _install_from_slow_source(job)
+    output = job.get("_last_run_output") or ()
+    if stalled or (rc > 0 and _packages_unreachable(output) and not _output_shows_disk_full(output)):
+        settled = 0 if _install_locked_packages(spec, job, py, env) else None
+        if settled is None and stalled:
+            mirror = _user_index_mirror(env)  # the second stalled try went without it
+            settled = _install_with_fetched_wheels(job, argv, _env_without_host(env, mirror) if mirror else env)
+        if settled is None:
+            settled = _install_from_slow_source(job)
         if settled is not None:
             rc, stalled = settled, None
     if stalled:
         raise stalled
+    if rc == 0:
+        shutil.rmtree(managed_root(spec) / ".fetched-wheels", ignore_errors=True)
     if rc != 0:
         if _output_shows_disk_full(job.get("_last_run_output") or ()):
             raise _StepError(f"uv pip install failed (exit {rc}): no space left on device.",
@@ -2917,6 +2993,9 @@ def _install_deps(spec: SidecarSpec, job: dict) -> None:
                 f"uv pip install failed (exit {rc}): no C++ compiler found.",
                 _missing_compiler_remediation(),
             )
+        if _certificate_untrusted(job.get("_last_run_output") or ()):
+            raise _StepError(f"uv pip install failed (exit {rc}): untrusted certificate.",
+                             _CERTIFICATE_REMEDIATION)
         output = job.get("_last_run_output") or ()
         package = None if _transient_cause(output) else _failed_package(output)
         if package:
@@ -2994,6 +3073,7 @@ def _install_locked_packages(spec: SidecarSpec, job: dict, py: Path, env: "dict[
             rc = _run_logged(job, argv, timeout=_UV_PIP_INSTALL_TIMEOUT_S, env=env,
                              stall_watch=_UvStallWatch(_uv_cache_dir(env), patient=patient))
             if rc != 0:
+                _raise_if_disk_full(job, rc)
                 return rc
         return 0
 
@@ -3007,9 +3087,19 @@ def _install_locked_packages(spec: SidecarSpec, job: dict, py: Path, env: "dict[
     return False
 
 
+def _raise_if_disk_full(job: dict, rc: int) -> None:
+    """End the install when the run that just failed filled the disk: another
+    source would only write more, and restoring the first failure would hide it.
+    A stalled or timed-out run (``rc`` below 0) is left to the caller."""
+    if rc > 0 and _output_shows_disk_full(job.get("_last_run_output") or ()):
+        raise _DiskFull(f"uv pip install failed (exit {rc}): no space left on device.",
+                        _DISK_FULL_REMEDIATION)
+
+
 def _first_failure(job: dict) -> dict:
     """What the error to report is built from, kept while other sources are tried."""
-    return {key: job.get(key) for key in ("_last_run_output", "_last_run_stall", "_last_install_mirror")}
+    return {key: job.get(key) for key in (
+        "_last_run_output", "_last_run_pending", "_last_run_stall", "_last_install_mirror")}
 
 
 def _remember_slow_source(job: dict, run: Callable[[], int]) -> None:
@@ -3130,16 +3220,134 @@ def _run_uv_install(job: dict, argv: list[str], env: "dict[str, str]") -> int:
     if rc <= 0:  # success, timeout, spawn failure
         return rc
     output = list(job.get("_last_run_output") or ())
-    cause = _transient_cause(output)
+    # Running again cannot change a refused certificate; other sources still follow.
+    cause = None if _certificate_untrusted(output) else _transient_cause(output)
     if not cause or _output_shows_disk_full(output) or _output_shows_missing_compiler(output):
         return rc
     mirror = _user_index_mirror(env) if cause == "network" else None
+    if cause == "network" and not mirror:
+        # The same command again would start every unfinished file over.
+        settled = _install_with_fetched_wheels(job, argv, env)
+        if settled is not None:
+            return settled
     if mirror:
         env = _env_without_host(env, mirror)
     _log(job, f"uv pip install hit a temporary {cause} error; retrying once"
               f"{f' from PyPI instead of {mirror}' if mirror else ''} …")
     _pause(job, _RETRY_DELAY_S)
-    return _run_uv_install_with_stall_retry(job, argv, env)
+    rc = _run_uv_install_with_stall_retry(job, argv, env)
+    output = job.get("_last_run_output") or ()
+    if (mirror and rc > 0 and _transient_cause(output) == "network"
+            and not _output_shows_disk_full(output)):
+        settled = _install_with_fetched_wheels(job, argv, env)  # PyPI's connection drops too
+        if settled is not None:
+            return settled
+    return rc
+
+
+def _index_urls(argv: list[str], env: "dict[str, str]") -> list[str]:
+    """The package indexes *argv* under *env* uses, in uv's priority order."""
+    from services.resumable_wheels import PYPI
+
+    extra: list[str] = []
+    default: Optional[str] = None
+    for flag, value in zip(argv, argv[1:]):
+        if flag in ("--extra-index-url", "--index"):
+            extra.append(value)
+        elif flag in ("--index-url", "--default-index", "-i"):
+            default = value
+    for key in ("UV_INDEX", "UV_EXTRA_INDEX_URL"):
+        extra.extend(env.get(key, "").split())
+    if default is None:
+        default = (env.get("UV_DEFAULT_INDEX") or env.get("UV_INDEX_URL") or PYPI).strip()
+    return [re.sub(r"^[A-Za-z0-9_-]+=(?=https?://)", "", url) for url in (*extra, default)]
+
+
+def _install_with_fetched_wheels(job: dict, argv: list[str], env: "dict[str, str]") -> Optional[int]:
+    """Finish an install whose big files keep breaking off (uv cannot resume one).
+
+    Fetches what was in flight with resume, then runs *argv* again with those
+    files at hand, for as long as each round brings another package. Returns the
+    exit code that settled it, or None (with the first failure restored) when
+    this could not help.
+    """
+    from services import pinned_download, resumable_wheels
+
+    failed = _first_failure(job)
+    folder = Path(get_engines_dir(DATA_DIR)) / job["engine_id"] / ".fetched-wheels"
+    versions: dict = {}
+    python: Optional[tuple[int, int]] = None
+    tried: set[str] = set()
+    ready: list[str] = []  # checked in this run; older files are never offered
+    indexes = [*resumable_wheels.project_indexes(argv), *_index_urls(argv, env)]
+    rc: Optional[int] = None
+    while True:
+        names = [n for n in (job.get("_last_run_pending") or ()) if n not in tried]
+        if not names or env.get("UV_OFFLINE", "").strip():
+            break
+        if not versions:
+            _log(job, "The connection breaks off before a large package is complete; fetching it in resumable parts …")
+            python = _python_version(argv[argv.index("--python") + 1]) if "--python" in argv else None
+            resolved = _ResolvedVersions(None)
+            if python is None:
+                break
+            planned = _run_logged(job, [*argv, "--dry-run"], timeout=600, env=env, stall_watch=resolved)
+            if planned != 0:
+                _raise_if_disk_full(job, planned)
+                break
+            versions = resolved.versions
+        fetched = False
+        for name in names:
+            tried.add(name)
+            version = versions.get(name.lower())
+            wheel = version and resumable_wheels.find_wheel(name, version, indexes, python)
+            if not wheel:
+                _log(job, f"{name}: no resumable copy found; leaving it to uv.")
+                continue
+            # The download and uv's unpacked copy, less what is already here.
+            have = resumable_wheels.bytes_on_disk(wheel, folder)
+            if disk_free_bytes(folder) < 2 * wheel.size - have + _GIB:
+                _log(job, f"{name}: not enough free space to fetch it separately.")
+                continue
+            shown = [-1]
+
+            def progress(share: float, name: str = name, wheel: Any = wheel, shown: list = shown) -> None:
+                if int(share * 20) > shown[0]:
+                    shown[0] = int(share * 20)
+                    _log(job, f"{name}: {shown[0] * 5}% of {wheel.size / 1024 ** 2:.0f} MB")
+
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                found = resumable_wheels.fetch(wheel, folder, lambda: _check_cancelled(job), progress)
+                ready.append(found.resolve().as_uri())  # uv splits a plain path at commas
+                fetched = True
+            except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+                if pinned_download.disk_is_full(exc):
+                    raise _DiskFull("Fetching packages failed: no space left on device.",
+                                    _DISK_FULL_REMEDIATION) from exc
+                _log(job, f"{name}: could not be fetched either ({_redact(exc)}).")
+        if not fetched:
+            break
+        links = [*filter(None, map(str.strip, env.get("UV_FIND_LINKS", "").split(","))), *ready]
+        rc = _run_logged(job, [*argv, *(part for link in links for part in ("--find-links", link))],
+                         timeout=_UV_PIP_INSTALL_TIMEOUT_S, env=env,
+                         stall_watch=_UvStallWatch(_uv_cache_dir(env)))
+        if rc == 0:
+            return 0
+        _raise_if_disk_full(job, rc)
+        if rc != _RC_STALLED and not (rc > 0 and _packages_unreachable(job.get("_last_run_output") or ())):
+            return rc
+    job.update(failed)
+    return None
+
+
+def _python_version(py: str) -> Optional[tuple[int, int]]:
+    try:
+        out = subprocess.run([py, "-I", "-c", "import sys; print(*sys.version_info[:2])"], capture_output=True,
+                             text=True, errors="replace", timeout=15).stdout.split()
+        return int(out[0]), int(out[1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return None
 
 
 def _run_uv_install_with_stall_retry(job: dict, argv: list[str], env: "dict[str, str]") -> int:
@@ -3702,6 +3910,17 @@ class _UvStallWatch:
             return [f"{name} ({size})" if size else name for name, size in self.downloading.items()]
 
 
+@dataclass
+class _ResolvedVersions(_UvStallWatch):
+    """Reads ``+ name==version`` from a uv dry run instead of watching it."""
+
+    versions: dict = field(default_factory=dict)
+
+    def observe(self, line: str) -> None:
+        if m := re.match(r"\s*\+ ([A-Za-z0-9._-]+)==(\S+)", _ANSI_RE.sub("", line)):
+            self.versions[m.group(1).lower()] = m.group(2)
+
+
 def _wait_unless_cancelled(job: dict, proc: "subprocess.Popen", timeout: float) -> int:
     """``proc.wait(timeout)`` that raises as soon as the install is cancelled."""
     end = time.monotonic() + timeout
@@ -3718,6 +3937,35 @@ def _wait_unless_cancelled(job: dict, proc: "subprocess.Popen", timeout: float) 
 def _run_logged(job: dict, argv: list[str], *, timeout: float,
                 env: "dict[str, str] | None" = None,
                 stall_watch: "_UvStallWatch | None" = None) -> int:
+    """:func:`_run_logged_once`, and every uv call of an install trusts this
+    computer's certificates once one of them met an issuer uv does not know.
+
+    A company proxy or antivirus adds its certificate to the system store, not
+    to uv's own list. Hashes are checked as before.
+    """
+    def run(run_env: "dict[str, str] | None") -> int:
+        return _run_logged_once(job, argv, timeout=timeout, env=run_env, stall_watch=stall_watch)
+
+    if Path(argv[0] or "").stem.lower() != "uv":
+        return run(env)
+
+    def trusting() -> int:
+        return run({**(os.environ if env is None else env), "UV_SYSTEM_CERTS": "1"})
+
+    if job.get("_uv_system_certs"):
+        return trusting()
+    rc = run(env)
+    chosen = any(k in (os.environ if env is None else env) for k in _UV_CERTIFICATE_ENV_VARS)
+    if rc <= 0 or chosen or not _certificate_untrusted(job.get("_last_run_output") or ()):
+        return rc
+    job["_uv_system_certs"] = True
+    _log(job, "The download's certificate is not known to uv; using this computer's own certificates.")
+    return trusting()
+
+
+def _run_logged_once(job: dict, argv: list[str], *, timeout: float,
+                     env: "dict[str, str] | None" = None,
+                     stall_watch: "_UvStallWatch | None" = None) -> int:
     """Run *argv*, streaming combined stdout+stderr lines into the job log.
 
     Returns the exit code; -1 on timeout (process tree killed) or spawn
@@ -3740,6 +3988,8 @@ def _run_logged(job: dict, argv: list[str], *, timeout: float,
     popen_kwargs = _install_containment_kwargs()
     tail: deque[str] = deque(maxlen=60)
     job["_last_run_output"] = tail
+    # The live record: a long install pushes early announcements out of `tail`.
+    job["_last_run_pending"] = stall_watch.downloading if stall_watch is not None else {}
     try:
         proc = spawn_owned(
             argv,

@@ -1,4 +1,5 @@
 import { assertOutsideAppFolder, isInAppFolder } from './app-folder';
+import { readableProbeLine } from './runtime-import-probe';
 import { renameSyncWithRetry } from './rename-retry';
 import { replaceFileSync } from './replace-file-sync';
 import { localDataIdentity } from './local-data-identity';
@@ -23,6 +24,7 @@ import { pypiFilesHost } from './pypi-mirror';
 import { SetupLog, scrubSetupText } from './setup-log';
 import { checkSetupConnection, setupProbeUrl } from './setup-connection-check';
 import { downloadProxyEnv } from './proxy-env';
+import { modelDownloadProxy, refreshSystemProxy } from './system-proxy';
 import {
   installRuntime,
   MISSING_SYSTEM_LIBRARY_CODE,
@@ -43,6 +45,7 @@ import {
   type RuntimeRegion,
   runtimeRequiredGib,
 } from './runtime-project';
+import { setupErrorOutput, setupOutputIssue, shortSetupError } from './setup-output';
 import { detectSetupHardware, type SetupHardware } from './setup-hardware';
 import { collectHostSnapshot, freeGb, type HostSnapshot } from './host-snapshot';
 import {
@@ -1445,6 +1448,7 @@ export class BackendSupervisor extends EventEmitter<{
         torchVariant: resolveTorchVariant().variant,
       });
       if (!url) return { status: 'unavailable', checkedAt: Date.now() };
+      await refreshSystemProxy();
       const result = await checkSetupConnection(url, downloadProxyEnv());
       this.setupLog.append(`Connection check: ${JSON.stringify(result)}`);
       return result;
@@ -1799,6 +1803,9 @@ export class BackendSupervisor extends EventEmitter<{
         this.setStage('failed', { message: plan.error });
         return;
       }
+      const modelProxy = await modelDownloadProxy();
+      if (gen !== this.generation) return;
+      setBackendOnlyEnv({ OMNIVOICE_SYSTEM_PROXY: modelProxy });
       this.spawnChild(plan, gen);
       if (gen !== this.generation || this.stage !== 'starting') return;
       void this.waitUntilReady(gen, startupBudgetMs());
@@ -1903,6 +1910,8 @@ export class BackendSupervisor extends EventEmitter<{
         // Keep reused Tauri environments unowned so uninstall never removes them.
         writeRuntimeLocation(runtimeRoot, true);
       }
+      await refreshSystemProxy();
+      if (gen !== this.generation || controller.signal.aborted) return;
       await installRuntime(
         backendRoot(),
         project,
@@ -2058,6 +2067,7 @@ export class BackendSupervisor extends EventEmitter<{
       if (gen === this.generation) {
         this.setupFailedDownloadSource = runtimeFailureDownloadSource(error);
         const code = (error as NodeJS.ErrnoException)?.code;
+        const output = setupErrorOutput(error);
         this.setupIssue =
           code === 'INTEL_MAC_UNSUPPORTED'
             ? (platformSetupIssue() ?? 'unsupported_platform')
@@ -2073,12 +2083,14 @@ export class BackendSupervisor extends EventEmitter<{
                       ? 'files_locked'
                       : ['EACCES', 'EPERM', 'EROFS'].includes(code || '')
                         ? 'access'
-                        : undefined;
+                        : setupOutputIssue(output);
         this.setupRequiredGib =
           code === 'ENOSPC' ? (error as { requiredGib?: number }).requiredGib : undefined;
         this.runtimeRepairFailed = this.repairAttempted;
         this.runtimeInterrupted = interrupted;
-        const message = runtimeFailureMessage(error);
+        const message = [runtimeFailureMessage(error), shortSetupError(output)]
+          .filter(Boolean)
+          .join('\n');
         this.pushLog('err', message);
         this.setStage('setup_required', { message });
       }
@@ -2720,7 +2732,8 @@ export class BackendSupervisor extends EventEmitter<{
       pending += chunk;
       const lines = pending.split(/[\r\n]+/);
       pending = lines.pop() ?? '';
-      for (const line of lines) if (line.length > 0) this.pushLog(stream, line, true, stale());
+      for (const line of lines)
+        if (line.length > 0) this.pushLog(stream, readableProbeLine(line), true, stale());
     });
     readable.on('end', flushPending);
     readable.on('error', (error: unknown) => {

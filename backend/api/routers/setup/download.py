@@ -113,6 +113,8 @@ _unfinished_file: dict[str, str] = {}
 _active_installs = _modelscope.writing
 _active_installs_lock = _modelscope.writing_lock
 _install_tasks: set[asyncio.Task] = set()
+#: Running warm-ups; shutdown cancels them before it unloads models.
+_warm_ups: set[asyncio.Task] = set()
 _install_tasks_by_repo: dict[str, asyncio.Task] = {}
 
 from core import activity as _activity  # noqa: E402
@@ -887,7 +889,32 @@ async def install_model(req: InstallModelRequest):
             _main_plan = None  # file list of this repo's revision; None = preflight failed
             _preflight_error: "Exception | None" = None
             _dependency_plans: dict = {}
+            # Automatic mode only: the other Hugging Face address, then ModelScope.
+            from services import endpoint_race, hub_proxy, modelscope_source
+            _tried_hosts: set = set()
+            _hub_blocked: "bool | None" = None
+
+            def _modelscope_plan() -> list:
+                if model_spec.get("dependencies"):
+                    return []
+                return modelscope_source.files_for(hub_repo, dl_kwargs["revision"], allow_patterns)
+
+            def _hub_is_blocked() -> bool:
+                """Neither Hugging Face address answers, so more tries there only
+                cost minutes. Asked once, and only where ModelScope can help."""
+                nonlocal _hub_blocked
+                if _hub_blocked is None:
+                    _hub_blocked = bool(
+                        not _gated and modelscope_source.allowed() and _modelscope_plan()
+                        and modelscope_source.hub_blocked())
+                    if _hub_blocked:
+                        _tried_hosts.update(modelscope_source.HUB_HOSTS)
+                return _hub_blocked
+
             try:
+                # Listing the files is retried for a long time on a blocked line.
+                if endpoint_race.last_check_failed() and _hub_is_blocked():
+                    raise ConnectionError("Hugging Face and its mirror do not answer")
                 _main_plan = list(snapshot_download(**_preflight_kwargs))  # nosec B615 -- immutable revision_for pin
                 _plan = list(_main_plan)
                 for dependency in model_spec.get("dependencies") or ():
@@ -988,12 +1015,8 @@ async def install_model(req: InstallModelRequest):
             _max_attempts = 5
             _attempt = 0
             _segmented_disabled = False
-            # Automatic mode only: the other Hugging Face address, then ModelScope.
-            from services import endpoint_race, modelscope_source
-            _tried_hosts: set = set()
             _hub_error: "Exception | None" = None
             _modelscope_files: list = []
-            _asked_hub = False
 
             def _use_endpoint(endpoint) -> None:
                 nonlocal _endpoint, _hub_token
@@ -1007,23 +1030,6 @@ async def install_model(req: InstallModelRequest):
                     dl_kwargs.pop("token", None)
                 else:
                     dl_kwargs["token"] = _hub_token
-
-            def _modelscope_plan() -> list:
-                if model_spec.get("dependencies"):
-                    return []
-                return modelscope_source.files_for(hub_repo, dl_kwargs["revision"], allow_patterns)
-
-            def _hub_is_blocked() -> bool:
-                """Neither Hugging Face address answers, so more tries there only
-                cost minutes. Asked once, and only where ModelScope can help."""
-                nonlocal _asked_hub
-                if _asked_hub or _gated or not modelscope_source.allowed() or not _modelscope_plan():
-                    return False
-                _asked_hub = True
-                if not modelscope_source.hub_blocked():
-                    return False
-                _tried_hosts.update(modelscope_source.HUB_HOSTS)
-                return True
 
             def _next_source(error: Exception) -> bool:
                 """After the last try: switch to a source not used yet, if any."""
@@ -1086,6 +1092,8 @@ async def install_model(req: InstallModelRequest):
                         and req.repo_id == hub_repo
                         and _segmented_enabled()
                         and not _xet_active()
+                        # Its connections are direct; the plain downloader's are routed.
+                        and not hub_proxy.in_use()
                     ):
                         _kept_before = _kept_bytes.get(hub_repo, 0)
                         try:
@@ -1128,7 +1136,7 @@ async def install_model(req: InstallModelRequest):
                                 raise
                             _handed_over = True
                     if _snapshot_path is None:
-                        if _handed_over or _segmented_disabled:
+                        if _handed_over or _segmented_disabled or hub_proxy.in_use():
                             # The plain path fetches those files whole: free the
                             # space and take back the progress before it starts.
                             _discard_segmented_leftovers(hub_repo)
@@ -1265,8 +1273,10 @@ async def install_model(req: InstallModelRequest):
             # Reconcile after every successful local install so the new model
             # becomes usable without a restart or a second manual selection.
             try:
-                from services.performance_profiles import reconcile_active_profile
+                from services.performance_profiles import reconcile_active_profile, replace_starter_voice
 
+                if replace_starter_voice(req.repo_id):
+                    logger.info("main voice model replaced the starter voice")
                 activated = reconcile_active_profile()
                 if activated:
                     logger.info("model install activated performance profile: %s", activated)
@@ -1275,6 +1285,7 @@ async def install_model(req: InstallModelRequest):
                 # reconciliation fails; readiness refresh and manual selection
                 # remain available instead of misreporting the download.
                 logger.exception("performance profile reconciliation failed after model install")
+            _warm_in_background(req.repo_id, loop)
         except _InstallCancelled:
             _resolving.set()
             logger.info("model install cancelled: %s", req.repo_id)
@@ -1400,6 +1411,21 @@ async def install_model(req: InstallModelRequest):
 
     task.add_done_callback(install_finished)
     return {"status": "install_started", "repo_id": req.repo_id}
+
+
+def _warm_in_background(repo_id: str, loop: asyncio.AbstractEventLoop) -> None:
+    """Load a just downloaded main voice; the finished install never depends on it."""
+    from services.model_manager import warm_installed_voice
+
+    def start() -> None:
+        task = loop.create_task(warm_installed_voice(repo_id))
+        _warm_ups.add(task)
+        task.add_done_callback(_warm_ups.discard)
+
+    try:
+        loop.call_soon_threadsafe(start)
+    except RuntimeError:  # the app is closing
+        logger.debug("warm-up skipped: the app is closing")
 
 
 async def cancel_install_and_wait(repo_id: str) -> None:

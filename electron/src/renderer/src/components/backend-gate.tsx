@@ -601,7 +601,12 @@ export function BackendGate({ children, repairDock }: BackendGateProps) {
                   : 'divide-y divide-border/50 overflow-hidden rounded-xl border border-border/50 bg-card/20 empty:hidden'
               }
             >
-              <DiagnosticConsent askUnanswered={welcome} />
+              <DiagnosticConsent
+                // Read again when installing starts: an answer given before it is done with.
+                key={installing ? 'installing' : 'asking'}
+                askUnanswered={welcome}
+                onlyUnanswered={installing}
+              />
               {setup && (
                 <SetupAnalyticsConsent
                   askUnanswered={welcome}
@@ -794,11 +799,6 @@ export function BackendGate({ children, repairDock }: BackendGateProps) {
                 welcome ? 'mt-2 border-t border-border/40 pt-5' : 'border-t border-border/40 pt-3'
               }
             >
-              {welcome && (
-                <div className="mb-3 flex justify-center">
-                  <SetupInstallMenu disabled={setupBusy} onInstall={() => void runSetup()} />
-                </div>
-              )}
               <SetupHelpLinks
                 leading={setup || installing ? <SetupLogButton /> : undefined}
                 report={
@@ -826,7 +826,11 @@ export function BackendGate({ children, repairDock }: BackendGateProps) {
         </div>
       </div>
       {!recovering && repairDock}
-      {showSetupLinks && <SetupCommunityFooter />}
+      {showSetupLinks && (
+        <SetupCommunityFooter>
+          {welcome && <SetupInstallMenu disabled={setupBusy} onInstall={() => void runSetup()} />}
+        </SetupCommunityFooter>
+      )}
     </div>
   );
 

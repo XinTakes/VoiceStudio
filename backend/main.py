@@ -722,6 +722,12 @@ def _phase_a_build_inner() -> None:
         restore_env(_load_all_prefs(), read_secret=read_secret, write_secret=write_secret)
     except Exception:
         pass
+    # The remembered Hugging Face pick may have needed the computer's proxy. Not
+    # earlier: this imports huggingface_hub, which fixes the cache folder, timeouts
+    # and trusted certificates set above, and a proxy saved in Settings wins.
+    from services.endpoint_race import restore_proxy
+
+    restore_proxy()
     # MIOpen's default find mode runs an exhaustive algorithm search the first
     # time it sees each convolution *shape*, and shape-varying vocoders pay it
     # again on nearly every call — ~18 s per new BigVGAN input shape on an
@@ -1684,7 +1690,11 @@ async def _application_lifespan(app: FastAPI):
     # OS thread running, so a short bound would print "done" while that thread
     # is still alive. Threads can't be killed, so no finite bound removes this;
     # 20 s just narrows the window.
+    # Not imported here: an app that quits early may never have loaded it.
+    downloads = sys.modules.get("api.routers.setup.download")
+    warm_ups = getattr(downloads, "_warm_ups", ())
     await _cancel_and_await_tasks(
+        *warm_ups,
         getattr(app.state, "idle_task", None),
         getattr(app.state, "worker_task", None),
         getattr(app.state, "profile_reconcile_task", None),

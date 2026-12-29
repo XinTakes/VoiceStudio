@@ -935,7 +935,7 @@ it('labels the binary disk preflight units as GiB and a minimum rather than a do
   backendStatus.runtimeFreeGib = 6;
   renderGate('setup_required');
   expect(screen.getByTestId('setup-free-space')).toHaveTextContent(
-    '6 GiB free on this drive; at least 5 GiB needed for the runtime',
+    '6 GB free on this drive; at least 5 GB needed for the runtime',
   );
 });
 
@@ -987,6 +987,10 @@ it('offers help links before opening either install option', () => {
     expect.stringContaining('social/discord.svg'),
   );
   expect(screen.getByTestId('backend-gate-scroll')).not.toContainElement(footer);
+  // The one step a new user must take stays in view in the smallest window.
+  expect(footer).toContainElement(
+    screen.getByRole('button', { name: i18n.t('modelMaintenance.install') }),
+  );
   const header = within(screen.getByRole('banner'));
   expect(header.getByRole('link', { name: i18n.t('setupHelp.discord_short') })).toHaveAttribute(
     'href',
@@ -1234,7 +1238,7 @@ it('shows the install action, region and Python on first launch, and opens remot
     );
     const install = screen.getByRole('button', { name: i18n.t('modelMaintenance.install') });
     expect(install).toBeEnabled();
-    expect(screen.getByTestId('setup-help-links').parentElement).toContainElement(install);
+    expect(screen.getByRole('contentinfo')).toContainElement(install);
     const runtimeSection = screen
       .getByRole('heading', {
         name: i18n.t('settings.python_runtime_title'),
@@ -1470,6 +1474,16 @@ it('offers independent diagnostic consent before setup and keeps the choice thro
     fireEvent.click(toggle);
     await waitFor(() => expect(setConsent).toHaveBeenCalledWith(false));
     await waitFor(() => expect(toggle).not.toBeChecked());
+    // Answered: the installing screen does not bring the question back.
+    backendStatus.stage = 'installing';
+    view.rerender(
+      <BackendGate>
+        <div>workspace</div>
+      </BackendGate>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('switch', { name: i18n.t('diagnostics.title') })).toBeNull(),
+    );
   } finally {
     localStorage.removeItem('voicestudio.setup.analytics-consent.v1');
   }
@@ -1507,7 +1521,8 @@ it('reports a language load failure and clears it on a successful choice', async
     renderGate('setup_required');
     const choose = () => {
       fireEvent.click(screen.getByRole('button', { name: i18n.t('settings.language') }));
-      fireEvent.click(screen.getByRole('option', { name: /Deutsch/i }));
+      // By text: a role query computes the name of all 51 options, seconds on a busy machine.
+      fireEvent.click(screen.getByText(/Deutsch/i).closest('[role="option"]')!);
     };
     choose();
     const message = await screen.findByText(i18n.t('settings.save_failed'));

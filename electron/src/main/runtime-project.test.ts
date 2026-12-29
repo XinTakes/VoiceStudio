@@ -20,6 +20,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { downloadRuntimeInstaller } from './runtime-download';
 import { createHash } from 'node:crypto';
 import {
@@ -569,6 +570,37 @@ describe('packaged runtime setup', () => {
     await expect(readFile(join(project, '.runtime-ready'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
+  });
+
+  it("retries a refused certificate with the computer's own and keeps them", async () => {
+    const { bundle, project } = await fixture();
+    const trusted: (string | undefined)[] = [];
+    const run = vi.fn(
+      async (command: string, args: string[], _cwd: string, env?: NodeJS.ProcessEnv) => {
+        if (command !== 'uv') return undefined;
+        trusted.push(env?.UV_SYSTEM_CERTS);
+        if (args[0] === 'sync' && !env?.UV_SYSTEM_CERTS)
+          throw Object.assign(new Error('Runtime setup exited with code 2'), {
+            stderr: 'error: invalid peer certificate: UnknownIssuer',
+          });
+        if (args[0] === 'sync') await interpreter(project);
+        return undefined;
+      },
+    );
+
+    await installRuntime(
+      bundle,
+      project,
+      'uv',
+      run,
+      new AbortController().signal,
+      undefined,
+      'global',
+    );
+
+    const first = trusted.indexOf('1');
+    expect(first).toBeGreaterThan(0);
+    expect(trusted.slice(first).every((value) => value === '1')).toBe(true);
   });
 
   it('rejects Intel Macs before creating files or downloading dependencies', async () => {
@@ -1720,7 +1752,7 @@ describe('packaged runtime setup', () => {
     const run = vi.fn();
     await expect(
       installRuntime(bundle, project, null, run, new AbortController().signal),
-    ).rejects.toThrow(/needs at least \d+ GiB/);
+    ).rejects.toThrow(/needs at least \d+ GB/);
     expect(fetch).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
   });
@@ -1736,7 +1768,7 @@ describe('packaged runtime setup', () => {
     });
     await expect(
       installRuntime(bundle, project, null, vi.fn(), new AbortController().signal),
-    ).rejects.toThrow('GiB');
+    ).rejects.toThrow('GB of free disk space');
     expect(partialAtCheck).toBe(false);
   });
   it('reuses the app-private uv after a cancelled or failed installation', async () => {
@@ -2360,6 +2392,115 @@ describe('multi-connection download of large locked wheels (#3411)', () => {
     expect(await runtimeReady(bundle, project)).toBe(true);
   });
 
+  it('fetches a smaller wheel itself once uv lost its connection', async () => {
+    forcePlatform('win32');
+    vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
+    const small = Buffer.alloc(5 * 1024 ** 2, 3);
+    vi.mocked(httpsRangeTransport).mockReturnValue({
+      transport: async (_url, start, end) =>
+        (async function* () {
+          yield small.subarray(start, end + 1);
+        })(),
+      probeSize: async () => small.length,
+      close: () => undefined,
+    });
+    const { bundle, project } = await fixture();
+    const lock = LOCK.replace(digest, createHash('sha256').update(small).digest('hex'));
+    await writeFile(join(bundle, 'uv.lock'), lock);
+    const seen: string[] = [];
+    const run = vi.fn(async (_command: string, args: string[]) => {
+      if (args[0] === '-v') return DRY_RUN;
+      if (args[0] !== 'sync') return undefined;
+      const now = await readFile(join(project, 'uv.lock'), 'utf8');
+      seen.push(now);
+      // What uv 0.11 prints; it starts over and is cut at the same place again.
+      if (!now.includes('file://'))
+        throw Object.assign(new Error('Runtime setup exited with code 1'), {
+          stderr:
+            '  x Failed to download `torch==2.8.0+cu128`\n  |-> error decoding response body\n' +
+            '  |-> error reading a body from connection\n  `-> end of file before message length reached',
+        });
+      await interpreter(project);
+      return undefined;
+    });
+    await installRuntime(
+      bundle,
+      project,
+      'uv',
+      run,
+      new AbortController().signal,
+      undefined,
+      'global',
+    );
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toBe(lock);
+    expect(seen[1]).toContain('url = "file://');
+    expect(await readFile(join(project, 'uv.lock'), 'utf8')).toBe(lock);
+    expect(await runtimeReady(bundle, project)).toBe(true);
+  }, 30_000);
+
+  it('fetches the package uv lost before leaving any download to uv', async () => {
+    forcePlatform('win32');
+    vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
+    const small = Buffer.alloc(5 * 1024 ** 2, 3);
+    const smallUrl =
+      'https://files.pythonhosted.org/packages/a8/db/253133d7/accelerate-1.14.0-py3-none-any.whl';
+    const sizeOf = (url: string) => (url.includes('accelerate') ? small : data);
+    vi.mocked(httpsRangeTransport).mockReturnValue({
+      transport: async (url, start, end) =>
+        (async function* () {
+          yield sizeOf(url).subarray(start, end + 1);
+        })(),
+      probeSize: async (url) => sizeOf(url).length,
+      close: () => undefined,
+    });
+    const { bundle, project } = await fixture();
+    const lock = `${LOCK}[[package]]\nname = "accelerate"\nversion = "1.14.0"\nwheels = [{ url = "${smallUrl}", hash = "sha256:${createHash('sha256').update(small).digest('hex')}" }]\n`;
+    await writeFile(join(bundle, 'uv.lock'), lock);
+    const seen: string[] = [];
+    const run = vi.fn(async (_command: string, args: string[]) => {
+      if (args[0] === '-v')
+        return `${DRY_RUN}\nDEBUG Identified uncached distribution: accelerate==1.14.0`;
+      if (args[0] !== 'sync') return undefined;
+      seen.push(await readFile(join(project, 'uv.lock'), 'utf8'));
+      if (seen.at(-1)!.includes(smallUrl))
+        throw Object.assign(new Error('Runtime setup exited with code 1'), {
+          stderr: '  x Failed to download `accelerate==1.14.0`\n  |-> error decoding response body',
+        });
+      await interpreter(project);
+      return undefined;
+    });
+    const log = vi.fn();
+    const signal = new AbortController().signal;
+    await installRuntime(bundle, project, 'uv', run, signal, undefined, 'global', { log });
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.match(/url = "file:/g)).toHaveLength(2);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('The connection dropped'));
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('letting uv download them'));
+    expect(await readFile(join(project, 'uv.lock'), 'utf8')).toBe(lock);
+  }, 30_000);
+
+  it('leaves everything to uv when the prefetch itself breaks', async () => {
+    forcePlatform('win32');
+    vi.spyOn(process, 'arch', 'get').mockReturnValue('x64');
+    vi.mocked(httpsRangeTransport).mockImplementation(() => {
+      throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    });
+    const { bundle, project } = await fixture();
+    await writeFile(join(bundle, 'uv.lock'), LOCK);
+    const seen: string[] = [];
+    const run = vi.fn(async (_command: string, args: string[]) => {
+      if (args[0] === '-v') return DRY_RUN;
+      if (args[0] !== 'sync') return undefined;
+      seen.push(await readFile(join(project, 'uv.lock'), 'utf8'));
+      await interpreter(project);
+      return undefined;
+    });
+    const signal = new AbortController().signal;
+    await installRuntime(bundle, project, 'uv', run, signal, undefined, 'global');
+    expect(seen).toEqual([LOCK]);
+  });
+
   it('can be turned off with OMNIVOICE_SETUP_CONNECTIONS=1', async () => {
     vi.stubEnv('OMNIVOICE_SETUP_CONNECTIONS', '1');
     const { seen, planning } = await install();
@@ -2583,6 +2724,23 @@ describe('retryTransientDownload (#3882)', () => {
     expect(sync).toHaveBeenCalledTimes(3);
   });
 
+  it('says the connection dropped, not that the server failed, for a cut transfer', async () => {
+    const cut = Object.assign(new Error('Runtime setup exited with code 1'), {
+      stderr: 'error decoding response body\n  end of file before message length reached',
+    });
+    const { retryTransientDownload } = await import('./runtime-project');
+    const log = vi.fn();
+    const failure = await retryTransientDownload(
+      vi.fn().mockRejectedValue(cut),
+      signal(),
+      log,
+      [1],
+      noWait,
+    ).catch((error: Error) => error);
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/^The connection dropped/));
+    expect((failure as Error).message).toMatch(/^The connection dropped.*press Retry/s);
+  });
+
   it('does not treat a status-like number in a path as a server error', async () => {
     const { isTransientDownloadFailure } = await import('./runtime-project');
     expect(
@@ -2611,6 +2769,16 @@ describe('retryTransientDownload (#3882)', () => {
   it('does not retry a lock timeout', async () => {
     const { isTransientDownloadFailure } = await import('./runtime-project');
     expect(isTransientDownloadFailure(new Error('lock timed out'))).toBe(false);
+    // uv's own words when neither its list nor the computer trusts the issuer.
+    expect(
+      isTransientDownloadFailure(
+        new Error(
+          'error sending request for url (https://pypi.org/simple/six/)\n' +
+            '  Caused by: client error (Connect)\n' +
+            '  Caused by: invalid peer certificate: UnknownIssuer',
+        ),
+      ),
+    ).toBe(false);
   });
 
   it('does not repeat a non-network failure', async () => {
@@ -2669,6 +2837,38 @@ describe('installManagedPython', () => {
     expect(env.UV_PYTHON_INSTALL_MIRROR).toBe(mirror);
   });
 
+  it('tries the resumable fetch before the second source only when the transfer was cut', async () => {
+    const cut = Object.assign(new Error('Runtime setup exited with code 1'), {
+      stderr: 'Caused by: error reading a body from connection',
+    });
+    const attempt = async (failure: Error, installed: boolean) => {
+      const order: string[] = [];
+      const run = vi.fn(async () => {
+        order.push('uv');
+        if (order.length === 1) throw failure;
+      });
+      const resume = async () => {
+        order.push('parts');
+        return installed;
+      };
+      const signal = new AbortController().signal;
+      await installManagedPython('uv', [], '/p', {}, run, signal, true, () => {}, resume);
+      return order;
+    };
+    expect(await attempt(cut, true)).toEqual(['uv', 'parts']);
+    expect(await attempt(cut, false)).toEqual(['uv', 'parts', 'uv']);
+    // Blocked, unresolvable or untrusted: the other server is the answer, as before.
+    for (const stderr of [
+      'error sending request for url (https://github.com/x)\ndns error',
+      'invalid peer certificate: UnknownIssuer',
+      'HTTP status client error (407 Proxy Authentication Required)',
+    ])
+      expect(await attempt(Object.assign(new Error('failed'), { stderr }), true)).toEqual([
+        'uv',
+        'uv',
+      ]);
+  });
+
   it('keeps a chosen region, a cancelled setup and a refused launch on the first attempt', async () => {
     const run = vi.fn(async () => {
       throw stalled;
@@ -2689,6 +2889,162 @@ describe('installManagedPython', () => {
     ).rejects.toMatchObject({ code: 'EPERM' });
     expect(run).toHaveBeenCalledTimes(2);
     expect(refused).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Python archive fetched in parts', () => {
+  const file = 'cpython-3.11.16+20260901-x86_64-pc-windows-msvc-install_only_stripped.tar.gz';
+  const base = 'https://releases.astral.sh/github/python-build-standalone/releases/download';
+  const listing = `warning: something\n${JSON.stringify([
+    { implementation: 'pypy', variant: 'default', url: 'https://example.org/pypy.tar.gz' },
+    {
+      implementation: 'cpython',
+      variant: 'default',
+      url: `${base}/20260901/${encodeURIComponent(file)}`,
+    },
+  ])}\n`;
+  const data = Buffer.alloc(3 * 1024 ** 2 + 7, 5);
+  const lost = Object.assign(new Error('Runtime setup exited with code 1'), {
+    stderr: 'error: Failed to install cpython\n  Caused by: Request failed after 5 retries in 9s',
+  });
+
+  async function install(refuse: false | string = false) {
+    const asked: string[] = [];
+    vi.mocked(httpsRangeTransport).mockReturnValue({
+      transport: async (url, start, end) => {
+        asked.push(url);
+        return (async function* () {
+          yield data.subarray(start, end + 1);
+        })();
+      },
+      probeSize: async () => data.length,
+      close: () => undefined,
+    });
+    const { bundle, project } = await fixture();
+    const mirrors: (string | undefined)[] = [];
+    let copy: Buffer | undefined;
+    const run = vi.fn(async (_c: string, args: string[], _p: string, env?: NodeJS.ProcessEnv) => {
+      if (args[0] === 'python' && args[1] === 'list') return listing;
+      if (args[0] === 'python' && args[1] === 'install') {
+        const mirror = env?.UV_PYTHON_INSTALL_MIRROR;
+        mirrors.push(mirror);
+        if (!mirror?.startsWith('file:')) throw lost;
+        copy = await readFile(join(fileURLToPath(mirror), '20260901', file));
+        if (refuse) throw new Error(refuse);
+        return undefined;
+      }
+      if (args[0] === 'sync') await interpreter(project);
+      return undefined;
+    });
+    const log = vi.fn();
+    const signal = new AbortController().signal;
+    await installRuntime(bundle, project, 'uv', run, signal, undefined, 'global', { log });
+    return { project, mirrors, asked, log, copy };
+  }
+
+  it('offers uv the archive its own download kept losing', async () => {
+    const { project, mirrors, asked, copy } = await install();
+    expect(mirrors).toEqual([undefined, expect.stringMatching(/^file:\/\//)]);
+    expect(copy?.equals(data)).toBe(true);
+    // A chosen region names one source; nothing else is asked.
+    expect(new Set(asked)).toEqual(new Set([`${base}/20260901/${encodeURIComponent(file)}`]));
+    expect(existsSync(join(project, '..', '.tmp', 'python-archive'))).toBe(false);
+  });
+
+  it('asks the mirror the user set', async () => {
+    vi.stubEnv('UV_PYTHON_INSTALL_MIRROR', 'https://mirror.example/python');
+    const { asked } = await install();
+    expect(new Set(asked)).toEqual(
+      new Set([`https://mirror.example/python/20260901/${encodeURIComponent(file)}`]),
+    );
+  });
+
+  describe('with a second server to fall back to', () => {
+    async function auto(failure: Error | null, ranges = true, blocked = '') {
+      // github.com answers the region probe; nothing else does.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (String(url) !== 'https://github.com') throw new Error('ECONNREFUSED');
+          return new Response(null);
+        }),
+      );
+      vi.mocked(httpsRangeTransport).mockReturnValue({
+        transport: async (url, start, end) => {
+          if (blocked && url.startsWith(blocked)) throw new RangeUnsupportedError(url);
+          return (async function* () {
+            yield data.subarray(start, end + 1);
+          })();
+        },
+        probeSize: async () => (ranges ? data.length : 0),
+        close: () => undefined,
+      });
+      const { bundle, project } = await fixture();
+      const installs: string[] = [];
+      let listed = 0;
+      let after: string | undefined;
+      const run = vi.fn(async (_c: string, args: string[], _p: string, env?: NodeJS.ProcessEnv) => {
+        if (args[0] === 'python' && args[1] === 'list') {
+          listed++;
+          return listing;
+        }
+        if (args[0] === 'python' && args[1] === 'install') {
+          const mirror = env?.UV_PYTHON_INSTALL_MIRROR;
+          installs.push(!mirror ? 'github' : mirror.startsWith('file:') ? 'parts' : 'proxy');
+          if (failure && !mirror?.startsWith('file:')) throw failure;
+          return undefined;
+        }
+        if (args[0] === 'sync') {
+          after = env?.UV_PYTHON_INSTALL_MIRROR;
+          await interpreter(project);
+        }
+        return undefined;
+      });
+      const signal = new AbortController().signal;
+      await installRuntime(bundle, project, 'uv', run, signal, undefined, 'auto');
+      return { installs, listed, after };
+    }
+    const cut = Object.assign(new Error('Runtime setup exited with code 1'), {
+      stderr:
+        'Caused by: Request failed after 5 retries\n  Caused by: error decoding response body',
+    });
+
+    it('fetches in parts right after a cut download', async () => {
+      const { installs, after } = await auto(cut);
+      expect(installs).toEqual(['github', 'parts']);
+      expect(after).toBeUndefined();
+    });
+
+    it('keeps the second server for later GitHub files when only it had the parts', async () => {
+      const { installs, after } = await auto(cut, true, base);
+      expect(installs).toEqual(['github', 'parts']);
+      expect(after).toMatch(/^https:\/\/gh-proxy\.com\//);
+    });
+
+    it('goes on to the second server when the parts cannot be had', async () => {
+      const { installs, listed } = await auto(cut, false);
+      expect(installs).toEqual(['github', 'proxy']);
+      // Once before the second server and once after both, as before.
+      expect(listed).toBe(2);
+    });
+
+    it('asks nothing extra on a line that works', async () => {
+      expect(await auto(null)).toMatchObject({ installs: ['github'], listed: 0 });
+    });
+  });
+
+  it('leaves a broken version link to its own repair', async () => {
+    const { log } = await install(
+      'Missing expected target directory for Python minor version link at /rt/cpython-3.11.16',
+    );
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('in parts either'));
+  });
+
+  it('drops a copy uv refuses and goes on as before', async () => {
+    const { project, log } = await install('Hash mismatch');
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('Hash mismatch'));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('Skipping the interpreter check'));
+    expect(existsSync(join(project, '..', '.tmp', 'python-archive'))).toBe(false);
   });
 });
 

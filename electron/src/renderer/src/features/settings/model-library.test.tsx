@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 const mock = vi.hoisted(() => ({
   api: vi.fn(),
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
@@ -19,6 +19,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 import { ModelLibrary, PerformanceModelPacks, SystemRecommendations } from './model-library';
+import { MODEL_LICENCE_ASK_EVENT, type ModelLicenceAsk } from './model-license-contract';
 import { modelFamilies } from './model-family';
 import { EngineFamilyList } from './model-list/engine-family-list';
 import { DiarisationSettings } from './model-list/diarisation-list';
@@ -82,11 +83,13 @@ it('prioritizes required and curated models across families, with optional downl
       name: 'modelMaintenance.download',
     }),
   );
-  expect(mock.api).toHaveBeenCalledWith(
-    '/models/install',
-    expect.objectContaining({
-      body: JSON.stringify({ repo_id: 'required' }),
-    }),
+  await waitFor(() =>
+    expect(mock.api).toHaveBeenCalledWith(
+      '/models/install',
+      expect.objectContaining({
+        body: JSON.stringify({ repo_id: 'required' }),
+      }),
+    ),
   );
   await waitFor(() =>
     expect(invalidate).toHaveBeenCalledWith({
@@ -172,6 +175,33 @@ it('keeps distinct model names visible in the compact pack summary', async () =>
   expect(screen.getAllByText(/engineSidebar\.dictation/)).toHaveLength(2);
 });
 
+it('names the model when only one of the pack is left to install', async () => {
+  serveBalancedPack({ installed: false, freeGb: 40 });
+  const serve = mock.api.getMockImplementation()!;
+  const [first, second] = makeBalancedCatalogue(false);
+  let left = [first];
+  mock.api.mockImplementation((path: string) =>
+    path === '/models/install/status'
+      ? Promise.resolve({
+          jobs: left.map(({ repo_id }) => ({ repo_id, state: 'downloading', bytes_done: 1 })),
+        })
+      : serve(path),
+  );
+  const show = () =>
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PerformanceModelPacks compact />
+      </QueryClientProvider>,
+    );
+  const view = show();
+  expect(await screen.findByText(`${first.label} · `, { exact: false })).toBeInTheDocument();
+  expect(screen.queryByText(/models\.pack_installing/)).toBeNull();
+  view.unmount();
+  left = [first, second];
+  show();
+  expect(await screen.findByText(/models\.pack_installing/)).toBeInTheDocument();
+});
+
 it('lets an already installed pack be chosen even when the disk is nearly full', async () => {
   serveBalancedPack({ installed: true, freeGb: 0.2 });
   render(
@@ -205,6 +235,80 @@ it('disables a pack that still needs downloads when reserve space is missing', a
   fireEvent.click(blockedAction);
   expect(blockedAction).toBeDisabled();
   expect(mock.api).not.toHaveBeenCalledWith('/models/install', expect.anything());
+});
+
+describe('a pack with a model whose licence is not accepted', () => {
+  const licence = {
+    repo_id: performancePackRepos.balanced[0],
+    license: 'CC-BY-NC-4.0',
+    category: 'noncommercial',
+    fingerprint: 'v1:a',
+    required: true,
+    accepted: false,
+  };
+  const downloads = () => mock.api.mock.calls.filter(([path]) => path === '/models/install');
+
+  async function press(answer: 'yes' | 'no' | 'nobody', accepted = false) {
+    serveBalancedPack({ installed: false, freeGb: 40 });
+    const serve = mock.api.getMockImplementation()!;
+    mock.api.mockImplementation((path: string) =>
+      path === '/models'
+        ? Promise.resolve({
+            models: makeBalancedCatalogue(false).map((model, index) =>
+              index ? model : { ...model, license_acceptance: { ...licence, accepted } },
+            ),
+            disk_free_gb: 40,
+            disk_headroom_gb: 10,
+          })
+        : serve(path),
+    );
+    const asked: string[][] = [];
+    const dialog = (event: Event) => {
+      const ask = (event as CustomEvent<ModelLicenceAsk>).detail;
+      event.preventDefault();
+      // Nothing may be fetched while the question is open.
+      expect(downloads()).toHaveLength(0);
+      asked.push(ask.models.map((model) => model.repo_id));
+      ask.answer(answer === 'yes');
+    };
+    if (answer !== 'nobody') window.addEventListener(MODEL_LICENCE_ASK_EVENT, dialog);
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <PerformanceModelPacks />
+        </QueryClientProvider>,
+      );
+      const button = await screen.findByRole('button', { name: /models\.pack_install/ });
+      fireEvent.click(button);
+      await waitFor(() => expect(button).toBeEnabled());
+    } finally {
+      window.removeEventListener(MODEL_LICENCE_ASK_EVENT, dialog);
+    }
+    return asked;
+  }
+
+  it('asks first and downloads after a yes', async () => {
+    expect(await press('yes')).toEqual([[licence.repo_id]]);
+    expect(downloads()).toHaveLength(4);
+  });
+
+  it('downloads and changes nothing after a no', async () => {
+    expect(await press('no')).toHaveLength(1);
+    expect(downloads()).toHaveLength(0);
+    expect(mock.api).not.toHaveBeenCalledWith(
+      '/api/settings/performance-profile',
+      expect.objectContaining({ method: 'PUT' }),
+    );
+  });
+
+  it('does not ask again once accepted, and downloads when no dialog can ask', async () => {
+    expect(await press('yes', true)).toEqual([]);
+    expect(downloads()).toHaveLength(4);
+    cleanup();
+    vi.clearAllMocks();
+    await press('nobody');
+    expect(downloads()).toHaveLength(4);
+  });
 });
 
 it('unloads a resident model before deleting its slash-separated repository', async () => {
@@ -399,7 +503,7 @@ it('surfaces an interrupted cache as repairable and removable', async () => {
   );
 
   await screen.findByText('modelMaintenance.incomplete');
-  expect(screen.getByText('512.0 MB')).toBeInTheDocument();
+  expect(screen.getByText('512.0 MB / 2.00 GB')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'modelMaintenance.repair' }));
   await waitFor(() => expect(mock.api).toHaveBeenCalledWith('/models/install', expect.anything()));
   expect(screen.getByRole('button', { name: 'modelMaintenance.delete' })).toBeInTheDocument();
@@ -761,4 +865,27 @@ it('sends a gated install that failed on a chosen mirror to the mirror settings'
     'href',
     '/settings/models',
   );
+});
+it('keeps the loaded models, with Retry, when a later refresh fails', async () => {
+  let fail = false;
+  mock.api.mockImplementation(async (path: string) => {
+    if (path !== '/models') return {};
+    if (fail) throw new Error('offline');
+    return {
+      models: [
+        { repo_id: 'one', label: 'One', role: 'ASR', size_gb: 1, supported: true, curated: true },
+      ],
+    };
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <ModelLibrary />
+    </QueryClientProvider>,
+  );
+  await screen.findByText('One');
+  fail = true;
+  await act(() => client.invalidateQueries());
+  expect(await screen.findByRole('button', { name: 'common.retry' })).toBeEnabled();
+  expect(screen.getByText('One')).toBeTruthy();
 });

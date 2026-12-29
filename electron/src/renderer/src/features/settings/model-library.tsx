@@ -1,3 +1,4 @@
+import { LoadFailed } from '@/components/load-failed';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -32,6 +33,7 @@ import {
   type ModelMemoryEstimate,
 } from './model-catalogue-query';
 import { ModelLicense } from './model-license';
+import { askModelLicences, pendingModelLicences } from './model-license-contract';
 import { largestFittingTier, resolvePerformanceModelPack } from './performance-model-packs';
 import { modelDiskShortfall } from './model-disk-space';
 import { fmtGb } from '@shared/components/settings/models/format';
@@ -138,6 +140,8 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
     if (!profile.data || lowDisk) return;
     setStarting(true);
     try {
+      // Ask before the download: these models cannot be used without a yes.
+      if (!(await askModelLicences(pendingModelLicences(pack.missing)))) return;
       // Persist the requested policy before starting downloads. The backend
       // reconciles this profile after each successful model install, making
       // the pack active without another selection or an app restart.
@@ -284,7 +288,12 @@ export function PerformanceModelPacks({ compact = false }: { compact?: boolean }
         {packView && (
           <InstallProgress
             view={packView}
-            name={t('models.pack_installing', { count: activeJobs.length })}
+            name={
+              // One model left: its name says more than "1 pack models".
+              (activeJobs.length === 1 &&
+                pack.models.find((model) => model.repo_id === activeJobs[0].repo_id)?.label) ||
+              t('models.pack_installing', { count: activeJobs.length })
+            }
           />
         )}
 
@@ -379,14 +388,13 @@ export function ModelLibrary({ title, icon }: { title?: string; icon?: LucideIco
         icon={icon}
         contentVariant="cards"
       >
-        {catalogue.isError ? (
-          <Button variant="ghost" onClick={() => void catalogue.refetch()}>
-            {t('backend.retry')}
-          </Button>
+        {catalogue.isError && !catalogue.data ? (
+          <LoadFailed retry={() => void catalogue.refetch()} />
         ) : !models ? (
           <p className="p-4 text-sm">{t('preferences.loading')}</p>
         ) : (
           <>
+            {catalogue.isError && <LoadFailed retry={() => void catalogue.refetch()} />}
             {primary?.map(renderModel)}
             {optional.length > 0 && (
               <details className="group/models col-span-full">
