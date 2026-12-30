@@ -1209,10 +1209,11 @@ async def _phase_b(app: FastAPI) -> None:
     """The old lifespan startup body: DB init + background services. Handles
     land on app.state so the shutdown block (which may run after a startup
     that never finished) reads them with getattr(..., None) guards."""
-    from core.db import init_db
+    from core.db import hold_open, init_db
 
     _startup_progress.begin_step("db_migrate")
     init_db()
+    hold_open()
     # Network sharing is loopback-only by default; seed the (disabled) state
     # so the middleware and /system/network/state always have something to read.
     app.state.network_share = network_share.get_state()
@@ -1244,6 +1245,13 @@ async def _phase_b(app: FastAPI) -> None:
             logger.info("Startup: removed %d leftover temporary voice file(s).", leftovers)
     except Exception:
         logger.exception("Startup temporary-voice sweep failed (non-fatal).")
+    try:
+        from services.temp_voice_copies import sweep_unfinished_settings
+
+        if leftovers := sweep_unfinished_settings():
+            logger.info("Startup: removed %d unfinished settings file(s).", leftovers)
+    except Exception:
+        logger.exception("Startup unfinished-settings sweep failed (non-fatal).")
     # #2279: note the voices root in the longform cache before anything can
     # move the data dir, so legacy-keyed chapters stay findable after a move.
     from services.longform_render import record_startup_voices_root
@@ -1783,6 +1791,9 @@ async def lifespan(app: FastAPI):
                     from core import diagnostic_reports
                     diagnostic_reports.capture("backend_crash", stage="startup", error=error, reason="launch_failed")
                 raise
+            finally:
+                from core.db import release_open
+                release_open()
 
 
 app = FastAPI(

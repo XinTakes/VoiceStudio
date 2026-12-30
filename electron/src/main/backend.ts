@@ -58,6 +58,9 @@ import {
 } from './install-doctor';
 import { isNativeFaultExit } from '../shared/utils/nativeExit';
 import {
+  busyDataFolder,
+  busyDataFolderMessage,
+  dataStorageMessage,
   classifyInstallFailure,
   launchRefused,
   refusedProgram,
@@ -2930,13 +2933,15 @@ export class BackendSupervisor extends EventEmitter<{
     // End every readiness/supervisor loop for the dead ownership generation
     // before publishing the terminal result.
     this.generation++;
-    const recorded = this.crashes.record(
-      code,
-      signal,
-      exitedAt - this.startedAt,
-      this.log,
-      exitedAt,
-    );
+    // The engine this one replaces still holds the data folder: Windows can keep
+    // a crashed process for a while to save its dump. Try again by itself (#5087).
+    const heldFolder = busyDataFolder(this.childErrorLog);
+    // Waiting for a predecessor is not a crash: recording each try would push the
+    // crash that explains it out of the journal and out of the report.
+    if (heldFolder) this.crashes.resetCapture(false);
+    const recorded = heldFolder
+      ? undefined
+      : this.crashes.record(code, signal, exitedAt - this.startedAt, this.log, exitedAt);
     this.exitCode = code;
     this.exitSignal = signal;
     const bindFailure =
@@ -3003,17 +3008,34 @@ export class BackendSupervisor extends EventEmitter<{
       return;
     }
     // An engine that was serving and then died is restarted on its own, with
-    // backoff and a crash-loop limit. One that never started is not: that
-    // crash repeats, and its failure screen names the fix.
-    const wait = this.readyGeneration === gen ? this.autoRestarts.next(exitedAt) : null;
+    // backoff and a crash-loop limit. One that never started is not, unless it
+    // was only waiting for its predecessor: that crash repeats, and its failure
+    // screen names the fix.
+    const served = this.readyGeneration === gen;
+    const wait = served || heldFolder ? this.autoRestarts.next(exitedAt) : null;
     if (wait !== null) this.autoRestartAt = Date.now() + wait;
+    // An engine that served and then died may have logged a full disk without dying of it.
+    // The engine prints paths under a relative OMNIVOICE_DATA_DIR as it got them.
+    const givenDataDir = this.launchLog?.env.OMNIVOICE_DATA_DIR?.trim();
+    const storage =
+      served || !this.launchLog
+        ? undefined
+        : dataStorageMessage(
+            this.childErrorLog,
+            scrubText(backendDataDir(this.launchLog)),
+            ...(givenDataDir ? [scrubText(givenDataDir)] : []),
+          );
     this.setStage('crashed', {
       // The child was ours: the failure belongs to the managed runtime, and a
       // report that says "Managed: false" sends the triage the wrong way.
       managed: true,
-      message: startup
-        ? `Backend failed to start during '${startup.step}' (${why}): ${startup.reason}`
-        : `Backend exited unexpectedly (${why}).${lastLine ? ` Last output: ${lastLine}` : ''}${stderrTail(this.childErrorLog)}`,
+      message: heldFolder
+        ? busyDataFolderMessage(heldFolder)
+        : storage
+          ? storage
+          : startup
+            ? `Backend failed to start during '${startup.step}' (${why}): ${startup.reason}`
+            : `Backend exited unexpectedly (${why}).${lastLine ? ` Last output: ${lastLine}` : ''}${stderrTail(this.childErrorLog)}`,
     });
     if (wait === null) return;
     const crashedGeneration = this.generation;
